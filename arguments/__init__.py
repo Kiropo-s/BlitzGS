@@ -70,7 +70,6 @@ class AuxiliaryParams(ParamGroup):
         self.auto_start_checkpoint = False
         self.log_folder = "/tmp/gaussian_splatting"
         self.log_interval = 250
-        self.llffhold = 83
         self.backend = "default" # "default"
         super().__init__(parser, "Loading Parameters", sentinel)
 
@@ -97,7 +96,10 @@ class ModelParams(ParamGroup):
         self._resolution = 1
         self.data_device = "cuda"
         self.ds = 1
-        self.ratio = 1 # sampling the input point cloud
+        self.ratio = 1  # sampling the input point cloud
+        self.dataset_type = "auto"  # "auto" | "colmap" | "city"
+        self.split_strategy = "auto"  # "auto" | "all" | "llffhold"
+        self.llffhold = 8
         self.undistorted = False 
 
         self.load_iteration = None

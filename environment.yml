@@ -1,0 +1,49 @@
+name: blitzgs
+
+channels:
+  - nvidia
+  - conda-forge
+  - defaults
+
+dependencies:
+  # PyTorch3D v0.7.9 officially supports Python 3.10 and PyTorch <= 2.4.1.
+  - python=3.10.18
+  - pip=25.1
+  - setuptools=80.9.0
+  - ninja=1.13.1
+
+  # CUDA extensions use the complete local CUDA 12.4 toolkit at
+  # /usr/local/cuda-12.4. Do not add nvidia::cuda-toolkit here: its current
+  # 12.4 metapackage can resolve transitive components to CUDA 12.9.
+  - conda-forge::gcc_linux-64=12.4.0
+  - conda-forge::gxx_linux-64=12.4.0
+
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu124
+      - torch==2.4.1+cu124
+      - torchvision==0.19.1+cu124
+      - numpy==2.2.6
+      - opencv-python==4.12.0.88
+      - pillow==11.3.0
+      - plyfile==1.1.2
+      - kornia==0.8.1
+      - tqdm==4.67.1
+      - psutil==7.0.0
+      - debugpy==1.8.16
+      # Required by PyTorch3D; pin it before installing PyTorch3D from source.
+      - iopath==0.1.10
+
+# After `conda env create -f environment.yml` and `conda activate blitzgs`,
+# configure system CUDA activation hooks, then build the CUDA extensions:
+#
+# conda-enable-system-cuda124 blitzgs
+# conda deactivate && conda activate blitzgs
+#
+# pip install --no-build-isolation "https://github.com/facebookresearch/pytorch3d/archive/refs/tags/v0.7.9.tar.gz"
+# pip install --no-build-isolation submodule/diff-gaussian-rasterization_r
+# pip install --no-build-isolation submodule/diff-gaussian-rasterization_f
+# pip install --no-build-isolation submodule/simple-knn
+# pip install --no-build-isolation submodule/fused-ssim
+#
+# Do not use /usr/local/cuda-12.8 to build these extensions. The local driver
+# (570.86.10) supports CUDA 12.4, while PyTorch above ships CUDA 12.4 runtime.
