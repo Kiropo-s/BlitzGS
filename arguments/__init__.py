@@ -89,7 +89,7 @@ class ModelParams(ParamGroup):
         self.sh_degree = 3
         self._source_path = ""
         self._model_path = "/tmp/gaussian_splatting"
-        self._images = "images"
+        self.split = "train"
         self._white_background = False
         self.eval = False
         self.resolution_scales = [1.0]
@@ -97,9 +97,6 @@ class ModelParams(ParamGroup):
         self.data_device = "cuda"
         self.ds = 1
         self.ratio = 1  # sampling the input point cloud
-        self.dataset_type = "auto"  # "auto" | "colmap" | "city"
-        self.split_strategy = "auto"  # "auto" | "all" | "llffhold"
-        self.llffhold = 8
         self.undistorted = False 
 
         self.load_iteration = None

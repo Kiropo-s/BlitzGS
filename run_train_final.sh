@@ -21,8 +21,8 @@ EVAL_LOG="${LOG_ROOT}/${DATASET}_eval.log"
 
 mkdir -p "${LOG_ROOT}" "${OUTPUT_ROOT}"
 
-if [[ ! -d "${DATASET_PATH}/${RENDER_SPLIT}" ]]; then
-    echo "[ERROR] ${DATASET_PATH}/${RENDER_SPLIT} not found" >&2
+if [[ ! -f "${DATASET_PATH}/dataset.json" ]]; then
+    echo "[ERROR] canonical dataset manifest not found: ${DATASET_PATH}/dataset.json" >&2
     exit 1
 fi
 
@@ -40,10 +40,10 @@ NCCL_ASYNC_ERROR_HANDLING=1 TORCH_SHOW_CPP_STACKTRACES=1 ${LAUNCH_BLOCKING_ENV} 
 torchrun --standalone --nnodes=1 --nproc-per-node="${NPROC}" train.py \
     --bsz 4 \
     -s "${DATASET_PATH}" \
+    --split train \
     --resolution 4 \
     --model_path "${MODEL_PATH}" \
     --iterations "${MAX_ITERS}" \
-    --images train/rgbs \
     --test_iterations 999999 \
     --densify_until_iter 24000 \
     > "${TRAIN_LOG}" 2>&1 \
@@ -56,8 +56,8 @@ echo "[RENDER] split=${RENDER_SPLIT}"
 
 torchrun --nproc_per_node="${NPROC}" render_c.py \
     -m "${MODEL_PATH}" \
-    -s "${DATASET_PATH}/${RENDER_SPLIT}" \
-    --images images \
+    -s "${DATASET_PATH}" \
+    --split "${RENDER_SPLIT}" \
     --resolution 4 \
     --iteration "${MAX_ITERS}" \
     --skip_train --eval \

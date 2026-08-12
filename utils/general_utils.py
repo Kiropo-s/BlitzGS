@@ -45,6 +45,15 @@ def get_args():
     return ARGS
 
 
+def should_store_camera_image(uid, args):
+    """Return whether the current rank owns the image data for a camera."""
+    if not args.distributed_dataset_storage:
+        return True
+    if args.local_sampling:
+        return GLOBAL_RANK == uid % WORLD_SIZE
+    return LOCAL_RANK == 0
+
+
 def set_log_file(log_file):
     global LOG_FILE
     LOG_FILE = log_file

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # =============================================================================
-# BlitzGS - COLMAP dataset train/render/evaluate template
+# BlitzGS - canonical dataset train/render/evaluate template
 #
-# Defaults target Mill_19/building-pixsfm. Override paths and stages with env:
+# Defaults target the dataset-toolkit Mill-19 building output.
 #
 #   bash scripts/train_mill19_building.sh
 #   DATASET_NAME=rubble bash scripts/train_mill19_building.sh
@@ -35,13 +35,9 @@ PROJECT_DIR="$(dirname "${SCRIPT_DIR}")"
 cd "${PROJECT_DIR}"
 
 DATASET_NAME="${DATASET_NAME:-building}"
-DATASET_ROOT="${DATASET_ROOT:-${PROJECT_DIR}/data/Mill_19/${DATASET_NAME}-pixsfm}"
+DATASET_ROOT="${DATASET_ROOT:-/data1/jzy/Projects/datasets/processed/Mill_19/${DATASET_NAME}}"
 TRAIN_SPLIT="${TRAIN_SPLIT:-train}"
 EVAL_SPLIT="${EVAL_SPLIT:-val}"
-IMAGES_DIR="${IMAGES_DIR:-rgbs}"
-
-TRAIN_PATH="${DATASET_ROOT}/${TRAIN_SPLIT}"
-EVAL_PATH="${DATASET_ROOT}/${EVAL_SPLIT}"
 
 MAX_ITERS="${MAX_ITERS:-100000}"
 if (( MAX_ITERS % 1000 == 0 )); then
@@ -49,11 +45,13 @@ if (( MAX_ITERS % 1000 == 0 )); then
 else
     ITERATION_LABEL="${MAX_ITERS}"
 fi
-MODEL_PATH="${MODEL_PATH:-${PROJECT_DIR}/output/${DATASET_NAME}_${ITERATION_LABEL}}"
+RUN_LABEL="${RUN_LABEL:-${DATASET_NAME}_${ITERATION_LABEL}_new}"
+MODEL_PATH="${MODEL_PATH:-${PROJECT_DIR}/output/${RUN_LABEL}}"
+BASELINE_PATH="${BASELINE_PATH:-${PROJECT_DIR}/output/${DATASET_NAME}_${ITERATION_LABEL}_old}"
 LOG_ROOT="${LOG_ROOT:-${PROJECT_DIR}/logs}"
-TRAIN_LOG="${LOG_ROOT}/${DATASET_NAME}_train.log"
-RENDER_LOG="${LOG_ROOT}/${DATASET_NAME}_${EVAL_SPLIT}_render.log"
-METRICS_LOG="${LOG_ROOT}/${DATASET_NAME}_${EVAL_SPLIT}_metrics.log"
+TRAIN_LOG="${LOG_ROOT}/${RUN_LABEL}_train.log"
+RENDER_LOG="${LOG_ROOT}/${RUN_LABEL}_${EVAL_SPLIT}_render.log"
+METRICS_LOG="${LOG_ROOT}/${RUN_LABEL}_${EVAL_SPLIT}_metrics.log"
 
 # -----------------------------------------------------------------------------
 # Runtime controls
@@ -87,27 +85,27 @@ require_dir() {
     fi
 }
 
-check_colmap_split() {
-    local split_path="$1"
-    require_dir "${split_path}/${IMAGES_DIR}"
-    require_dir "${split_path}/sparse/0"
-}
-
-if [[ "${RUN_TRAIN}" == "1" ]]; then
-    check_colmap_split "${TRAIN_PATH}"
+require_dir "${DATASET_ROOT}"
+if [[ ! -f "${DATASET_ROOT}/dataset.json" ]]; then
+    echo "[ERROR] canonical dataset manifest not found: ${DATASET_ROOT}/dataset.json" >&2
+    exit 1
 fi
-if [[ "${RUN_RENDER}" == "1" ]]; then
-    check_colmap_split "${EVAL_PATH}"
+
+if [[ "${RUN_TRAIN}" == "1" && -d "${MODEL_PATH}" ]] && find "${MODEL_PATH}" -mindepth 1 -print -quit | grep -q .; then
+    echo "[ERROR] model output is not empty: ${MODEL_PATH}" >&2
+    echo "[ERROR] choose a new RUN_LABEL or MODEL_PATH; existing results are never overwritten" >&2
+    exit 1
 fi
 
 echo "============================================================"
 echo " BlitzGS train/render/evaluate"
 echo "============================================================"
 echo " Dataset:          ${DATASET_NAME}"
-echo " Train source:     ${TRAIN_PATH}"
-echo " Eval source:      ${EVAL_PATH}"
-echo " Images directory: ${IMAGES_DIR}"
+echo " Scene root:       ${DATASET_ROOT}"
+echo " Train split:      ${TRAIN_SPLIT}"
+echo " Eval split:       ${EVAL_SPLIT}"
 echo " Model output:     ${MODEL_PATH}"
+echo " Baseline:         ${BASELINE_PATH}"
 echo " GPUs:             ${NPROC}"
 echo " Iterations:       ${MAX_ITERS}"
 echo " Batch size:       ${BATCH_SIZE}"
@@ -117,6 +115,7 @@ echo "============================================================"
 
 COMMON_ENV=(
     "NCCL_ASYNC_ERROR_HANDLING=1"
+    "PYTHONUNBUFFERED=1"
     "TORCH_SHOW_CPP_STACKTRACES=1"
 )
 if [[ "${DEBUG_CUDA}" == "1" ]]; then
@@ -132,11 +131,9 @@ if [[ "${RUN_TRAIN}" == "1" ]]; then
     if env "${COMMON_ENV[@]}" \
         torchrun --standalone --nnodes=1 --nproc-per-node="${NPROC}" train.py \
             --bsz "${BATCH_SIZE}" \
-            --source_path "${TRAIN_PATH}" \
+            --source_path "${DATASET_ROOT}" \
+            --split "${TRAIN_SPLIT}" \
             --model_path "${MODEL_PATH}" \
-            --images "${IMAGES_DIR}" \
-            --dataset_type colmap \
-            --split_strategy all \
             --resolution "${RESOLUTION}" \
             --iterations "${MAX_ITERS}" \
             --test_iterations 999999 \
@@ -145,7 +142,7 @@ if [[ "${RUN_TRAIN}" == "1" ]]; then
             --simp_iteration1 15000 \
             --simp_iteration2 40000 \
             --imp_metric outdoor \
-            > "${TRAIN_LOG}" 2>&1; then
+            2>&1 | tee "${TRAIN_LOG}"; then
         echo "[TRAIN OK] finish $(date --iso-8601=seconds)"
     else
         echo "[TRAIN FAILED] see ${TRAIN_LOG}" >&2
@@ -163,16 +160,14 @@ if [[ "${RUN_RENDER}" == "1" ]]; then
     if env "${COMMON_ENV[@]}" \
         torchrun --standalone --nnodes=1 --nproc-per-node="${NPROC}" render_c.py \
             --model_path "${MODEL_PATH}" \
-            --source_path "${EVAL_PATH}" \
-            --images "${IMAGES_DIR}" \
-            --dataset_type colmap \
-            --split_strategy all \
+            --source_path "${DATASET_ROOT}" \
+            --split "${EVAL_SPLIT}" \
             --resolution "${RESOLUTION}" \
             --bsz "${BATCH_SIZE}" \
             --iteration "${RENDER_ITERATION}" \
             --skip_train \
             --eval \
-            > "${RENDER_LOG}" 2>&1; then
+            2>&1 | tee "${RENDER_LOG}"; then
         echo "[RENDER OK] output=${MODEL_PATH}/test"
     else
         echo "[RENDER FAILED] see ${RENDER_LOG}" >&2
@@ -186,15 +181,36 @@ fi
 if [[ "${RUN_METRICS}" == "1" ]]; then
     require_dir "${MODEL_PATH}/test"
     echo "[METRICS] start $(date --iso-8601=seconds)"
-    if python metrics.py \
+    if python -u metrics.py \
         --model_paths "${MODEL_PATH}" \
         --mode test \
         --num_gpus "${METRIC_GPUS}" \
-        > "${METRICS_LOG}" 2>&1; then
+        2>&1 | tee "${METRICS_LOG}"; then
         echo "[METRICS OK] results=${MODEL_PATH}/results_test.json"
     else
         echo "[METRICS FAILED] see ${METRICS_LOG}" >&2
         exit 1
+    fi
+
+    if [[ -f "${BASELINE_PATH}/results_test.json" ]]; then
+        python - "${BASELINE_PATH}/results_test.json" "${MODEL_PATH}/results_test.json" <<'PY'
+import json
+import sys
+
+baseline_path, candidate_path = sys.argv[1:]
+with open(baseline_path, encoding="utf-8") as handle:
+    baseline = next(iter(json.load(handle).values()))
+with open(candidate_path, encoding="utf-8") as handle:
+    candidate = next(iter(json.load(handle).values()))
+
+print("[COMPARE] candidate - baseline")
+for metric in ("PSNR", "SSIM", "LPIPS"):
+    old = float(baseline[metric])
+    new = float(candidate[metric])
+    print(f"[COMPARE] {metric}: old={old:.7f} new={new:.7f} delta={new - old:+.7f}")
+PY
+    else
+        echo "[COMPARE] baseline results not found: ${BASELINE_PATH}/results_test.json"
     fi
 fi
 

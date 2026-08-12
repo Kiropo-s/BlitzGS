@@ -71,19 +71,7 @@ class Camera(nn.Module):
         if args.time_image_loading:
             start_time = time.time()
 
-        if (
-            (
-                args.local_sampling
-                and args.distributed_dataset_storage
-                and utils.GLOBAL_RANK == uid % utils.WORLD_SIZE
-            )
-            or (
-                not args.local_sampling
-                and args.distributed_dataset_storage
-                and utils.LOCAL_RANK == 0
-            )
-            or (not args.distributed_dataset_storage)
-        ):
+        if utils.should_store_camera_image(uid, args):
             # load to cpu
             if image is not None:
                 self.original_image_backup = image.contiguous()
@@ -139,9 +127,7 @@ class Camera(nn.Module):
         ).squeeze(0)
         self.camera_center = self.world_view_transform.inverse()[3, :3]
 
-        depth_path = self.image_path.replace('images','depths')
-        depth_path = depth_path.replace('jpg','png')
-        self.depth_reliable = True
+        self.depth_reliable = False
         self.normal_mask = normal_mask
         self.noraml_gt = noraml_gt
         self.ncc_scale = 1

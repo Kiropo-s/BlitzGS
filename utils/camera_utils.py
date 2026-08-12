@@ -60,19 +60,7 @@ def loadCam(args, id, cam_info, decompressed_image=None, return_image=False, dep
     log_file = get_log_file()
     resolution = _get_resolution(orig_w, orig_h, args.resolution)
     # may use cam_info.uid
-    if (
-        (
-            args.local_sampling
-            and args.distributed_dataset_storage
-            and utils.GLOBAL_RANK == id % utils.WORLD_SIZE
-        )
-        or (
-            not args.local_sampling
-            and args.distributed_dataset_storage
-            and utils.LOCAL_RANK == 0
-        )
-        or (not args.distributed_dataset_storage)
-    ):
+    if utils.should_store_camera_image(id, args):
         if args.time_image_loading:
             start_time = time.time()
         image = Image.open(cam_info.image_path)
@@ -90,29 +78,13 @@ def loadCam(args, id, cam_info, decompressed_image=None, return_image=False, dep
         # Free the memory: because the PIL image has been converted to torch tensor, we don't need it anymore. And it takes up lots of cpu memory.
         image.close()
         image = None
-        if return_image: 
-            if "MatrixCity" in cam_info.image_path:
-                depth_path = cam_info.image_path.replace("images/", "depth/", 1)
-                mask_path = cam_info.image_path.replace('images','mask')
-                mask_path = mask_path.replace('jpg','png')
-            else:
-                depth_path = cam_info.image_path.replace('rgbs','depths')
-                mask_path = cam_info.image_path.replace('rgbs','mask')
-                mask_path = mask_path.replace('jpg','png')
-
-            depth_path = depth_path.replace('jpg','png')
-            _normal_path = cam_info.image_path.replace('rgbs','normals')
-            
-            resolution = _get_resolution(orig_w, orig_h, args.resolution)
-
+        if return_image:
             resized_image_gray = None
             depth_reliable = None
             invdepthmap = None
             mask = None
-
-            if os.path.exists(_normal_path):
-                normal_gt = None
-                normal_mask = None
+            noraml_gt = None
+            normal_mask = None
             
 
     else:

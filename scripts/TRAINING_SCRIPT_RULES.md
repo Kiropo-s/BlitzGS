@@ -1,122 +1,65 @@
-# BlitzGS Training Script Rules
+# BlitzGS Training Dataset Rules
 
-正式训练只支持两类运行时数据：通用 COLMAP 和经过 COLMAP 预处理的合成城市数据。Blender/NeRF Synthetic 读取函数保留在代码中，但不接入 `Scene` 主流程。
+BlitzGS training and evaluation consume canonical scene roots produced by
+`dataset-toolkit`. Raw MatrixCity, Mill-19, Blender, and generic COLMAP layouts
+are not runtime inputs.
 
-## 数据类型
+## Runtime input
 
-每个正式脚本必须显式声明：
-
-```bash
---dataset_type <colmap|city>
-```
-
-- `colmap`：Mill19、UrbanScene3D、GauUScene 或其他 COLMAP 数据。
-- `city`：采用 COLMAP 相机和点云格式的合成城市数据。
-- `auto`：仅用于交互式检查，不写入正式脚本。
-
-两种类型共用 `readColmapSceneInfo`。`city` 只表达数据来源，不维护另一份重复读取代码。
-
-## 数据目录契约
-
-每个训练或评测 split 都是独立、完整的 COLMAP 场景：
-
-```text
-<split>/
-  images/                  # 可由 --images 指定为 rgbs 等名称
-  sparse/0/
-```
-
-例如：
-
-```text
-<dataset>/
-  train/
-    rgbs/
-    sparse/0/
-  val/
-    rgbs/
-    sparse/0/
-  test/
-    images/
-    sparse/0/
-```
-
-训练时将 `source_path` 指向 `train/`；渲染和评测时指向 `val/` 或 `test/`。读取器不通过文件名猜测另一个 split，也不要求不同 split 存在同名图片。
-
-## 切分策略
-
-正式脚本必须显式声明：
-
-```bash
---split_strategy <all|llffhold>
-```
-
-### all
-
-使用当前 `source_path` 中的全部相机：
-
-- 正常训练时全部作为训练相机。
-- 带 `--eval` 加载时全部作为测试相机，同时保留一份用于计算场景归一化。
-
-这是 Mill19、合成城市和具有独立 train/val/test 目录的数据集的推荐策略：
-
-```bash
---split_strategy all
-```
-
-### llffhold
-
-仅用于单个 COLMAP 场景内部需要周期留出测试相机的情况：
-
-```bash
---split_strategy llffhold \
---llffhold 8
-```
-
-排序后的相机每隔 `N` 张进入测试集，其余进入训练集。`N` 必须大于 1，且切分后训练集不能为空。
-
-### auto
-
-`auto` 统一解析为 `all`，只用于交互式使用和默认参数。正式脚本必须写明 `all` 或 `llffhold`。
-
-## 训练模板
+`--source_path` always identifies a directory containing `dataset.json`.
+`--split` is a logical split declared by that manifest.
 
 ```bash
 torchrun --standalone --nnodes=1 --nproc-per-node=4 train.py \
-    --source_path "${DATASET_ROOT}/train" \
-    --model_path "${MODEL_PATH}" \
-    --images rgbs \
-    --dataset_type colmap \
-    --split_strategy all
+    --source_path "${SCENE_ROOT}" \
+    --split train \
+    --model_path "${MODEL_PATH}"
 ```
 
-合成城市数据将 `colmap` 改为 `city`：
+Training requires the logical `train` split and its initialization point
+cloud. The reader uses every frame declared by `train/frames.json`; it does not
+perform a runtime holdout.
 
-```bash
---dataset_type city \
---split_strategy all
-```
-
-## 渲染模板
-
-评测 split 必须显式覆盖训练配置中的源目录、图片目录和数据类型：
+Render an independently declared validation or test split with:
 
 ```bash
 torchrun --nproc-per-node=4 render_c.py \
     --model_path "${MODEL_PATH}" \
-    --source_path "${DATASET_ROOT}/val" \
-    --images rgbs \
-    --dataset_type colmap \
-    --split_strategy all \
-    --eval \
-    --skip_train
+    --source_path "${SCENE_ROOT}" \
+    --split val \
+    --eval --skip_train
 ```
 
-## 提交前检查
+Use `--split test` when `dataset.json` declares `test` rather than `val`.
+
+The following legacy parameters and behaviors are unsupported:
+
+```text
+--dataset_type
+--images
+--split_strategy
+--llffhold
+```
+
+The reader does not infer dataset type from names, parse raw transform files,
+derive sibling paths, skip missing frames, or write converted point clouds
+into the dataset directory.
+
+## Checks
 
 ```bash
-/data1/jzy/conda_envs/blitzgs/bin/python scripts/smoke/dataset_reader.py
-bash -n scripts/<training-script>.sh
+/data1/jzy/conda_envs/blitzgs/bin/python scripts/smoke/canonical_reader.py
+bash -n scripts/train_mill19_building.sh
+bash -n scripts/train_matrixcity_small_city_aerial.sh
 ```
 
-确认脚本没有使用 `dataset_type=auto` 或 `split_strategy=auto`，并明确设置 source split、图片目录、输出目录和 GPU 数量。
+## Dataset scripts
+
+- `scripts/train_mill19_building.sh` defaults to Mill-19 `building` with
+  `train/val` splits.
+- `scripts/train_matrixcity_small_city_aerial.sh` defaults to MatrixCity
+  `small_city_aerial` with `train/test` splits. Geometry priors published with
+  MatrixCity are not consumed by this training workflow. Its defaults stay
+  aligned with this fork's training baseline: 4 GPUs, batch size 4, 100000
+  iterations, resolution 4, density control through iteration 20000, and
+  importance passes at iterations 15000 and 40000.

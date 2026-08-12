@@ -38,48 +38,32 @@ pip install --no-build-isolation submodule/fused-ssim
 
 ## 📂 Data
 
-Create a `data/` folder at the project root:
+BlitzGS consumes canonical scene roots published by the sibling
+`dataset-toolkit` project. A scene root contains `dataset.json`,
+`conversion_report.json`, and the self-contained splits declared by the
+manifest. Raw dataset and generic COLMAP layouts are not runtime inputs.
 
-```bash
-mkdir data
-```
-
-### Get the COLMAP result
-
-Download the datasets following [the Mega-NeRF repository](https://github.com/cmusatyalab/mega-nerf).
-
-For Mill-19 and UrbanScene3D, run the following for each scene:
-
-```bash
-python tools/merge_val_train.py -d $DATASET_DIR(data/<scene_name>)
-bash tools/colmap_full.sh $COLMAP_RESULTS_DIR $DATASET_ROOT(data/<scene_name>)
-```
-
-For MatrixCity, follow the preprocessing from [CityGaussianV2](https://github.com/Linketic/CityGaussian/blob/main/doc/data_preparation.md).
-
-
-### Expected directory layout
-
-```
-data/
-├── <scene_name>  (Mill-19 and UrbanScene3D)
-│   ├── train/
-│   │   └── rgbs/        000000.jpg, 000001.jpg, ...
-│   ├── val/
-│   │   └── rgbs/        000000.jpg, 000001.jpg, ...
+```text
+<scene_root>/
+├── dataset.json
+├── conversion_report.json
+├── train/
+│   ├── images/
+│   ├── frames.json
 │   └── sparse/0/
-├── <scene_name>  (MatrixCity)
-│   ├── train/block_all/
-│   │   ├── images/      0000.png, 0001.png, ...
-│   │   └── sparse/0/
-│   └── test/block_all_test/
-│       ├── images/      0000.png, 0001.png, ...
-│       └── sparse/0/
+└── val/ or test/
 ```
 
 ## 🚀 Training
 
-Use [`run_train_final.sh`](run_train_final.sh). Edit the dataset and output paths at the top of the script, then run it directly.
+Use [`run_train_final.sh`](run_train_final.sh), or invoke training directly:
+
+```bash
+torchrun --standalone --nnodes=1 --nproc-per-node=4 train.py \
+    --source_path /path/to/canonical/scene \
+    --split train \
+    --model_path /path/to/output
+```
 
 ## 🎨 Rendering and Evaluation
 
@@ -87,8 +71,8 @@ Use [`run_train_final.sh`](run_train_final.sh). Edit the dataset and output path
 # Render a trained model (multi-GPU)
 torchrun --nproc_per_node <num_gpus> render_c.py \
     -m <model_path> \
-    -s <dataset_split_path> \
-    --images images \
+    -s <canonical_scene_root> \
+    --split <val_or_test> \
     --resolution 4 \
     --iteration <max_iters> \
     --skip_train --eval

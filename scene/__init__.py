@@ -14,7 +14,8 @@ import random
 import json
 from random import randint
 from utils.system_utils import searchForMaxIteration
-from scene.dataset_readers import sceneLoadTypeCallbacks, storePly
+from scene.canonical_reader import read_canonical_scene
+from scene.dataset_readers import CameraInfo, SceneInfo, storePly
 from scene.gaussian_model import GaussianModel
 from utils.camera_utils import cameraList_from_camInfos, camera_to_JSON, _get_resolution
 import utils.general_utils as utils
@@ -57,14 +58,12 @@ class Scene:
             print("Loading trained model at iteration {}".format(self.loaded_iter))
 
         utils.log_cpu_memory_usage("before loading images meta data")
-        loader = self._resolve_loader(args)
-        split_strategy = self._resolve_split_strategy(args)
-        scene_info = sceneLoadTypeCallbacks[loader](
+        scene_info = read_canonical_scene(
             args.source_path,
-            args.images,
+            args.split,
             args.eval,
-            args.llffhold,
-            split_strategy,
+            CameraInfo,
+            SceneInfo,
         )
 
         if not self.loaded_iter:
@@ -227,44 +226,6 @@ class Scene:
         utils.check_initial_gpu_memory_usage("after initializing point cloud")
         utils.log_cpu_memory_usage("after loading initial 3dgs points")
 
-    _MC_MARKERS = ("matrix_city", "matrixcity")
-
-    @staticmethod
-    def _resolve_loader(args):
-        """Resolve the configured or inferred dataset loader."""
-        dataset_type = getattr(args, "dataset_type", "auto") or "auto"
-        explicit_loaders = {
-            "colmap": "Colmap",
-            "city": "City",
-        }
-
-        dataset_type = dataset_type.lower()
-
-        if dataset_type != "auto":
-            if dataset_type not in explicit_loaders:
-                raise ValueError(
-                    f"Unknown dataset_type '{dataset_type}'. "
-                    "Expected one of: auto, colmap, city"
-                )
-            return explicit_loaders[dataset_type]
-
-        src = args.source_path.lower()
-        if any(m in src for m in Scene._MC_MARKERS) and "train" in src:
-            return "City"
-        if os.path.isdir(os.path.join(args.source_path, "sparse")):
-            return "Colmap"
-        raise ValueError(
-            f"Cannot auto-detect dataset type for: {args.source_path}. "
-            "Please specify --dataset_type explicitly."
-        )
-
-    @staticmethod
-    def _resolve_split_strategy(args):
-        """Resolve the public auto value before entering the dataset reader."""
-        split_strategy = args.split_strategy.lower()
-        return "all" if split_strategy == "auto" else split_strategy
-
-
     def save(self, iteration):
         point_cloud_path = os.path.join(
             self.model_path, "point_cloud/iteration_{}".format(iteration)
@@ -401,6 +362,8 @@ class SceneDataset:
                 self.epoch_loss.append(
                     sum(self.iteration_loss[-self.camera_size :]) / self.camera_size
                 )
+                # self.epoch_time.append(time.time() - self.last_time_point)
+                # self.epoch_n_sample.append(self.cur_iteration)
                 self.log_file.write(
                     "epoch {} loss: {}\n".format(
                         len(self.epoch_loss), self.epoch_loss[-1]
