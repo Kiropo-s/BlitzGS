@@ -70,3 +70,5 @@ tmp/
 # --- Keep these (negate ignore for repo-shipped assets) ---
 !assets/*.jpg
 !assets/*.png
+
+experiments/

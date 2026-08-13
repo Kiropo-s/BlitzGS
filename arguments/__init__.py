@@ -160,6 +160,7 @@ class OptimizationParams(ParamGroup):
 
 
         self.wo_image_weight = False
+        self.scale_loss_weight = 100.0
         self.scale_loss_from_iter = 0
         self.default_voxel_size = 0.0001
 

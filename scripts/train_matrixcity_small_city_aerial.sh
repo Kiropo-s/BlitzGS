@@ -45,7 +45,6 @@ else
 fi
 RUN_LABEL="${RUN_LABEL:-matrixcity_${DATASET_NAME}_${ITERATION_LABEL}}"
 MODEL_PATH="${MODEL_PATH:-${PROJECT_DIR}/output/${RUN_LABEL}}"
-BASELINE_PATH="${BASELINE_PATH:-}"
 LOG_ROOT="${LOG_ROOT:-${PROJECT_DIR}/logs}"
 TRAIN_LOG="${LOG_ROOT}/${RUN_LABEL}_train.log"
 RENDER_LOG="${LOG_ROOT}/${RUN_LABEL}_${EVAL_SPLIT}_render.log"
@@ -109,7 +108,6 @@ echo " Scene root:       ${DATASET_ROOT}"
 echo " Train split:      ${TRAIN_SPLIT}"
 echo " Eval split:       ${EVAL_SPLIT}"
 echo " Model output:     ${MODEL_PATH}"
-echo " Baseline:         ${BASELINE_PATH:-<none>}"
 echo " GPUs:             ${NPROC}"
 echo " Iterations:       ${MAX_ITERS}"
 echo " Batch size:       ${BATCH_SIZE}"
@@ -122,10 +120,13 @@ echo "============================================================"
 COMMON_ENV=(
     "PYTHONUNBUFFERED=1"
     "TORCH_NCCL_ASYNC_ERROR_HANDLING=1"
-    "TORCH_SHOW_CPP_STACKTRACES=1"
 )
 if [[ "${DEBUG_CUDA}" == "1" ]]; then
-    COMMON_ENV+=("CUDA_LAUNCH_BLOCKING=1" "BLITZGS_FINITE_CHECK=1")
+    COMMON_ENV+=(
+        "CUDA_LAUNCH_BLOCKING=1"
+        "BLITZGS_FINITE_CHECK=1"
+        "TORCH_SHOW_CPP_STACKTRACES=1"
+    )
     echo "[DEBUG] CUDA launch blocking and finite checks enabled"
 fi
 
@@ -197,26 +198,6 @@ if [[ "${RUN_METRICS}" == "1" ]]; then
         exit 1
     fi
 
-    if [[ -n "${BASELINE_PATH}" && -f "${BASELINE_PATH}/results_test.json" ]]; then
-        python - "${BASELINE_PATH}/results_test.json" "${MODEL_PATH}/results_test.json" <<'PY'
-import json
-import sys
-
-baseline_path, candidate_path = sys.argv[1:]
-with open(baseline_path, encoding="utf-8") as handle:
-    baseline = next(iter(json.load(handle).values()))
-with open(candidate_path, encoding="utf-8") as handle:
-    candidate = next(iter(json.load(handle).values()))
-
-print("[COMPARE] candidate - baseline")
-for metric in ("PSNR", "SSIM", "LPIPS"):
-    old = float(baseline[metric])
-    new = float(candidate[metric])
-    print(f"[COMPARE] {metric}: old={old:.7f} new={new:.7f} delta={new - old:+.7f}")
-PY
-    elif [[ -n "${BASELINE_PATH}" ]]; then
-        echo "[COMPARE] baseline results not found: ${BASELINE_PATH}/results_test.json"
-    fi
 fi
 
 echo "[DONE] model=${MODEL_PATH}"

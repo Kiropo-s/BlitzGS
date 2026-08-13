@@ -57,6 +57,34 @@ def visualize_scalars(scalar_tensor: torch.Tensor) -> np.ndarray:
     return cv2.cvtColor(cv2.applyColorMap(scalar_tensor, cv2.COLORMAP_INFERNO), cv2.COLOR_BGR2RGB)
 
 
+def compute_flattening_loss(gaussians, opt_args, batch_size):
+    """Apply the PGSR minimum-axis prior once per Gaussian shard."""
+    scales = gaussians.get_scaling
+    if opt_args.scale_loss_weight <= 0:
+        zero = scales.sum() * 0.0
+        return zero, zero.detach(), zero.detach()
+
+    sorted_scales = torch.sort(scales, dim=-1).values
+    min_scales = sorted_scales[:, 0]
+
+    global_count = torch.tensor(
+        min_scales.numel(), dtype=torch.long, device=min_scales.device
+    )
+    if utils.WORLD_SIZE > 1:
+        dist.all_reduce(global_count, op=dist.ReduceOp.SUM, group=utils.DEFAULT_GROUP)
+
+    global_count = global_count.clamp_min(1).to(min_scales.dtype)
+    loss = opt_args.scale_loss_weight * batch_size * min_scales.sum() / global_count
+    if min_scales.numel() == 0:
+        zero = loss.detach()
+        return loss, zero, zero
+
+    local_flat_ratio = (
+        min_scales / sorted_scales[:, 1].clamp_min(1e-8)
+    ).mean()
+    return loss, min_scales.mean().detach(), local_flat_ratio.detach()
+
+
 def training(dataset_args, opt_args, pipe_args, args, log_file):
 
     # Init auxiliary tools
@@ -194,6 +222,29 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
             iterations=iteration,
             opt=opt_args,
         )
+
+        flattening_loss = gaussians.get_scaling.sum() * 0.0
+        mean_min_scale = flattening_loss.detach()
+        flat_ratio = flattening_loss.detach()
+        if iteration > opt_args.scale_loss_from_iter:
+            flattening_loss, mean_min_scale, flat_ratio = compute_flattening_loss(
+                gaussians, opt_args, args.bsz
+            )
+            loss_sum = loss_sum + flattening_loss
+
+        log_flattening = utils.check_update_at_this_iter(
+            iteration, args.bsz, args.log_interval, 1
+        )
+        if utils.LOCAL_RANK == 0 and log_flattening:
+            log_file.write(
+                "[FlatGS iter={}] local_loss={:.8f} local_mean_min_scale={:.8f} "
+                "local_min_to_mid_ratio={:.8f}\n".format(
+                    iteration,
+                    flattening_loss.detach().item(),
+                    mean_min_scale.item(),
+                    flat_ratio.item(),
+                )
+            )
 
         timers.start("backward")
         loss_sum.backward()

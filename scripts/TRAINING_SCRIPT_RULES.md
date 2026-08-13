@@ -50,13 +50,28 @@ into the dataset directory.
 ```bash
 /data1/jzy/conda_envs/blitzgs/bin/python scripts/smoke/canonical_reader.py
 bash -n scripts/train_mill19_building.sh
+bash -n scripts/train_mill19_building_flat.sh
+bash -n scripts/ablate_mill19_building_flattening_30k.sh
+bash -n scripts/train_mill19_rubble.sh
 bash -n scripts/train_matrixcity_small_city_aerial.sh
 ```
 
 ## Dataset scripts
 
 - `scripts/train_mill19_building.sh` defaults to Mill-19 `building` with
-  `train/val` splits.
+  `train/val` splits and is the original Gaussian baseline. Its default
+  `scale_loss_weight` is `0.0`, and its default run label ends in
+  `_baseline_no_flat` to distinguish it from historical outputs that already
+  used the legacy minimum-scale loss.
+- `scripts/train_mill19_building_flat.sh` is the flattened-Gaussian variant.
+  It reuses the baseline workflow and defaults to `scale_loss_weight=100.0`
+  from iteration `0`.
+- `scripts/ablate_mill19_building_flattening_30k.sh` runs a matched 30k
+  screening experiment with six runs: a no-flat baseline; weights `10`, `30`,
+  and `100` starting at iteration `7000`; and weight `30` starting at iteration
+  `0` or `15000`.
+- `scripts/train_mill19_rubble.sh` defaults to Mill-19 `rubble` with
+  `train/val` splits and shares the validated Mill-19 training parameters.
 - `scripts/train_matrixcity_small_city_aerial.sh` defaults to MatrixCity
   `small_city_aerial` with `train/test` splits. Geometry priors published with
   MatrixCity are not consumed by this training workflow. Its defaults stay

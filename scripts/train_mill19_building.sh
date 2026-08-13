@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# BlitzGS - canonical dataset train/render/evaluate template
+# BlitzGS - Mill-19 building original Gaussian baseline
 #
 # Defaults target the dataset-toolkit Mill-19 building output.
 #
@@ -45,9 +45,8 @@ if (( MAX_ITERS % 1000 == 0 )); then
 else
     ITERATION_LABEL="${MAX_ITERS}"
 fi
-RUN_LABEL="${RUN_LABEL:-${DATASET_NAME}_${ITERATION_LABEL}_new}"
+RUN_LABEL="${RUN_LABEL:-${DATASET_NAME}_${ITERATION_LABEL}_baseline_no_flat}"
 MODEL_PATH="${MODEL_PATH:-${PROJECT_DIR}/output/${RUN_LABEL}}"
-BASELINE_PATH="${BASELINE_PATH:-${PROJECT_DIR}/output/${DATASET_NAME}_${ITERATION_LABEL}_old}"
 LOG_ROOT="${LOG_ROOT:-${PROJECT_DIR}/logs}"
 TRAIN_LOG="${LOG_ROOT}/${RUN_LABEL}_train.log"
 RENDER_LOG="${LOG_ROOT}/${RUN_LABEL}_${EVAL_SPLIT}_render.log"
@@ -61,6 +60,8 @@ METRIC_GPUS="${METRIC_GPUS:-${NPROC}}"
 BATCH_SIZE="${BATCH_SIZE:-4}"
 RESOLUTION="${RESOLUTION:-4}"
 RENDER_ITERATION="${RENDER_ITERATION:-${MAX_ITERS}}"
+SCALE_LOSS_WEIGHT="${SCALE_LOSS_WEIGHT:-0.0}"
+SCALE_LOSS_FROM_ITER="${SCALE_LOSS_FROM_ITER:-0}"
 
 RUN_TRAIN="${RUN_TRAIN:-1}"
 RUN_RENDER="${RUN_RENDER:-1}"
@@ -105,21 +106,25 @@ echo " Scene root:       ${DATASET_ROOT}"
 echo " Train split:      ${TRAIN_SPLIT}"
 echo " Eval split:       ${EVAL_SPLIT}"
 echo " Model output:     ${MODEL_PATH}"
-echo " Baseline:         ${BASELINE_PATH}"
 echo " GPUs:             ${NPROC}"
 echo " Iterations:       ${MAX_ITERS}"
 echo " Batch size:       ${BATCH_SIZE}"
 echo " Resolution:       ${RESOLUTION}"
+echo " Flatten weight:   ${SCALE_LOSS_WEIGHT}"
+echo " Flatten from:     ${SCALE_LOSS_FROM_ITER}"
 echo " Stages:           train=${RUN_TRAIN} render=${RUN_RENDER} metrics=${RUN_METRICS}"
 echo "============================================================"
 
 COMMON_ENV=(
-    "NCCL_ASYNC_ERROR_HANDLING=1"
+    "TORCH_NCCL_ASYNC_ERROR_HANDLING=1"
     "PYTHONUNBUFFERED=1"
-    "TORCH_SHOW_CPP_STACKTRACES=1"
 )
 if [[ "${DEBUG_CUDA}" == "1" ]]; then
-    COMMON_ENV+=("CUDA_LAUNCH_BLOCKING=1" "BLITZGS_FINITE_CHECK=1")
+    COMMON_ENV+=(
+        "CUDA_LAUNCH_BLOCKING=1"
+        "BLITZGS_FINITE_CHECK=1"
+        "TORCH_SHOW_CPP_STACKTRACES=1"
+    )
     echo "[DEBUG] CUDA launch blocking and finite checks enabled"
 fi
 
@@ -136,6 +141,8 @@ if [[ "${RUN_TRAIN}" == "1" ]]; then
             --model_path "${MODEL_PATH}" \
             --resolution "${RESOLUTION}" \
             --iterations "${MAX_ITERS}" \
+            --scale_loss_weight "${SCALE_LOSS_WEIGHT}" \
+            --scale_loss_from_iter "${SCALE_LOSS_FROM_ITER}" \
             --test_iterations 999999 \
             --densify_until_iter 20000 \
             --densification_interval 500 \
@@ -192,26 +199,6 @@ if [[ "${RUN_METRICS}" == "1" ]]; then
         exit 1
     fi
 
-    if [[ -f "${BASELINE_PATH}/results_test.json" ]]; then
-        python - "${BASELINE_PATH}/results_test.json" "${MODEL_PATH}/results_test.json" <<'PY'
-import json
-import sys
-
-baseline_path, candidate_path = sys.argv[1:]
-with open(baseline_path, encoding="utf-8") as handle:
-    baseline = next(iter(json.load(handle).values()))
-with open(candidate_path, encoding="utf-8") as handle:
-    candidate = next(iter(json.load(handle).values()))
-
-print("[COMPARE] candidate - baseline")
-for metric in ("PSNR", "SSIM", "LPIPS"):
-    old = float(baseline[metric])
-    new = float(candidate[metric])
-    print(f"[COMPARE] {metric}: old={old:.7f} new={new:.7f} delta={new - old:+.7f}")
-PY
-    else
-        echo "[COMPARE] baseline results not found: ${BASELINE_PATH}/results_test.json"
-    fi
 fi
 
 echo "[DONE] model=${MODEL_PATH}"

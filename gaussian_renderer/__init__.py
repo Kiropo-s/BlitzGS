@@ -429,10 +429,8 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
     # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
     from diff_gaussian_rasterization_r import GaussianRasterizationSettings, GaussianRasterizer
     screenspace_points = torch.zeros_like(pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda") + 0
-    try:
+    if screenspace_points.requires_grad:
         screenspace_points.retain_grad()
-    except:
-        pass
 
     # Set up rasterization configuration
     tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
@@ -515,10 +513,8 @@ def render_imp(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tens
     # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
     from diff_gaussian_rasterization_f import GaussianRasterizationSettings, GaussianRasterizer
     screenspace_points = torch.zeros_like(pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda") + 0
-    try:
+    if screenspace_points.requires_grad:
         screenspace_points.retain_grad()
-    except:
-        pass
 
     # Set up rasterization configuration
     tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
@@ -609,10 +605,8 @@ def render_simp(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Ten
     # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
     from diff_gaussian_rasterization_f import GaussianRasterizationSettings, GaussianRasterizer
     screenspace_points = torch.zeros_like(pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda") + 0
-    try:
+    if screenspace_points.requires_grad:
         screenspace_points.retain_grad()
-    except:
-        pass
 
     # Set up rasterization configuration
     tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)

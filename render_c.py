@@ -228,3 +228,12 @@ if __name__ == "__main__":
         args.skip_test,
         args,
     )
+
+    # Finish NCCL collectively instead of leaving process-group teardown to
+    # interpreter shutdown, where the renderer's CUDA extension may already be
+    # unloading.
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    if torch.distributed.is_initialized():
+        torch.distributed.barrier(group=utils.DEFAULT_GROUP)
+        torch.distributed.destroy_process_group()

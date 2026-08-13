@@ -117,7 +117,8 @@ class GaussianModel:
         denom,
         opt_dict,
         self.spatial_lr_scale,
-        *optional) = model_args
+        *optional,
+        ) = model_args
         self.training_setup(training_args)
         self.xyz_gradient_accum = xyz_gradient_accum
         self.denom = denom

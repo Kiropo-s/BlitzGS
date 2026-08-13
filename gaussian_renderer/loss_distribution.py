@@ -311,16 +311,6 @@ def batched_loss_computation(
                 print(f'NAN with rgb:{camera.image_name}')
                 continue
             batched_losses.append([Ll1, ssim_loss])
-            if iterations > opt.scale_loss_from_iter:
-                visibility_filter = render_pkg["visibility_filter"]
-                if visibility_filter is not None:
-                    if visibility_filter.sum() > 0:
-                        weight = 10.0
-                        scale = (render_pkg["scales_redistributed"])[visibility_filter]
-                        sorted_scale, _ = torch.sort(scale, dim=-1)
-                        min_scale_loss = sorted_scale[..., 0]
-                        loss += weight * min_scale_loss.mean()
-
             timers.stop("loss_computation")
 
         loss_sum += loss
