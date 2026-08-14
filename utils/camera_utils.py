@@ -11,8 +11,8 @@
 
 from scene.cameras import Camera
 import numpy as np
-from utils.general_utils import PILtoTorch, PILtoTorch_1, get_args, get_log_file
-import utils.general_utils as utils
+from utils.general_utils import PILtoTorch, PILtoTorch_1, should_store_camera_image
+from utils.runtime_context import DistributedContext, RuntimeContext
 from tqdm import tqdm
 from utils.graphics_utils import fov2focal
 import time
@@ -31,12 +31,12 @@ import os
 
 WARNED = False
 
-def _get_resolution(orig_w, orig_h, resolution):
+def _get_resolution(orig_w, orig_h, resolution, context=None):
     if resolution == -1:
         if orig_w > 1600:
             global WARNED
             if not WARNED:
-                utils.print_rank_0(
+                (context.print_rank_0 if context else print)(
                     "[ INFO ] Encountered quite large input images (>1.6K pixels width), rescaling to 1.6K.\n"
                     " If this is not desired, please explicitly specify '--resolution/-r' as 1"
                 )
@@ -50,17 +50,12 @@ def _get_resolution(orig_w, orig_h, resolution):
 def pix2ndc(v, S):
     return (v * 2.0 + 1.0) / S - 1.0
 
-def loadCam(args, id, cam_info, decompressed_image=None, return_image=False, depth_reliables = None, invdepthmaps = None , normal_mask = None, noraml_gt = None, depth_mask = None, resized_image_gray = None):
+def loadCam(args, id, cam_info, context, decompressed_image=None, return_image=False, depth_reliables = None, invdepthmaps = None , normal_mask = None, noraml_gt = None, depth_mask = None, resized_image_gray = None):
     orig_w, orig_h = cam_info.width, cam_info.height
-    # assert (
-    #     orig_w // args.resolution == utils.get_img_width() and orig_h // args.resolution == utils.get_img_height()
-    # ), "All images should have the same size. "
-
-    args = get_args()
-    log_file = get_log_file()
-    resolution = _get_resolution(orig_w, orig_h, args.resolution)
+    log_file = context.logger
+    resolution = _get_resolution(orig_w, orig_h, args.resolution, context)
     # may use cam_info.uid
-    if utils.should_store_camera_image(id, args):
+    if should_store_camera_image(id, args, context):
         if args.time_image_loading:
             start_time = time.time()
         image = Image.open(cam_info.image_path)
@@ -111,8 +106,8 @@ def loadCam(args, id, cam_info, decompressed_image=None, return_image=False, dep
         image=gt_image,
         gt_alpha_mask=loaded_mask,
         image_name=cam_info.image_name,
-        image_height = _get_resolution(orig_w, orig_h, args.resolution)[1],
-        image_width = _get_resolution(orig_w, orig_h, args.resolution)[0],
+        image_height = resolution[1],
+        image_width = resolution[0],
         uid=id,
         depth_params=cam_info.depth_params,
         image_path=cam_info.image_path,
@@ -121,18 +116,22 @@ def loadCam(args, id, cam_info, decompressed_image=None, return_image=False, dep
         normal_mask = normal_mask,
         noraml_gt =  noraml_gt,
         depth_mask = depth_mask,
-        resized_image_gray = resized_image_gray
+        resized_image_gray = resized_image_gray,
+        context=context,
     )
 
 
 def load_decompressed_image(params):
-    args, id, cam_info = params
-    return loadCam(args, id, cam_info, decompressed_image=None, return_image=True)
+    args, id, cam_info, global_rank, local_rank, world_size = params
+    context = RuntimeContext(
+        args=args,
+        distributed=DistributedContext(global_rank, local_rank, world_size),
+    )
+    return loadCam(args, id, cam_info, context, decompressed_image=None, return_image=True)
 
 
 # Modify this code to support shared_memory.SharedMemory to make inter-process communication faster
-def decompressed_images_from_camInfos_multiprocess(cam_infos, args):
-    args = get_args()
+def decompressed_images_from_camInfos_multiprocess(cam_infos, args, context):
     decompressed_images = []
     depth_reliables= []
     invdepthmaps = []
@@ -145,7 +144,12 @@ def decompressed_images_from_camInfos_multiprocess(cam_infos, args):
     # Create a pool of processes
     with multiprocessing.Pool(processes=24) as pool:
         # Prepare data for processing
-        tasks = [(args, id, cam_info) for id, cam_info in enumerate(cam_infos)]
+        distributed = context.distributed
+        tasks = [
+            (args, id, cam_info, distributed.global_rank,
+             distributed.local_rank, distributed.world_size)
+            for id, cam_info in enumerate(cam_infos)
+        ]
 
         # Map load_camera_data to the tasks
         # results = pool.map(load_decompressed_image, tasks)
@@ -153,7 +157,7 @@ def decompressed_images_from_camInfos_multiprocess(cam_infos, args):
             tqdm(
                 pool.imap(load_decompressed_image, tasks),
                 total=total_cameras,
-                disable=(utils.LOCAL_RANK != 0),
+                disable=(distributed.local_rank != 0),
             )
         )
         # print(len(results))
@@ -170,8 +174,7 @@ def decompressed_images_from_camInfos_multiprocess(cam_infos, args):
 
 
 
-def decompressed_images_from_camInfos_multiprocess_single_gpu(cam_infos, args):
-    args = get_args()
+def decompressed_images_from_camInfos_multiprocess_single_gpu(cam_infos, args, context):
     decompressed_images = []
     depth_reliables= []
     invdepthmaps = []
@@ -184,7 +187,12 @@ def decompressed_images_from_camInfos_multiprocess_single_gpu(cam_infos, args):
     # Create a pool of processes
     # with multiprocessing.Pool(processes=24) as pool:
         # Prepare data for processing
-    tasks = [(args, id, cam_info) for id, cam_info in enumerate(cam_infos)]
+    distributed = context.distributed
+    tasks = [
+        (args, id, cam_info, distributed.global_rank,
+         distributed.local_rank, distributed.world_size)
+        for id, cam_info in enumerate(cam_infos)
+    ]
 
     # Map load_camera_data to the tasks
     # results = pool.map(load_decompressed_image, tasks)
@@ -244,7 +252,6 @@ def load_decompressed_image_shared(params):
 def decompressed_images_from_camInfos_multiprocess_sharedmem(
     cam_infos, resolution_scale, args
 ):
-    args = get_args()
     decompressed_images = []
     total_cameras = len(cam_infos)
 
@@ -326,29 +333,30 @@ def set_rays_od(cams):
 
 
 
-def cameraList_from_camInfos(cam_infos, args):
-    args = get_args()
-
-    if utils.DEFAULT_GROUP.size() > 1 and args.multiprocesses_image_loading:
+def cameraList_from_camInfos(cam_infos, args, context):
+    group = context.distributed.default_group
+    if group.size() > 1 and args.multiprocesses_image_loading:
         decompressed_images, depth_reliables, invdepthmaps,  depth_masks, noramls_gt, normal_masks, resized_image_gray = decompressed_images_from_camInfos_multiprocess(
-            cam_infos, args
+            cam_infos, args, context
         )
         # decompressed_images = decompressed_images_from_camInfos_multiprocess_sharedmem(cam_infos, resolution_scale, args)
     else:
         decompressed_images, depth_reliables, invdepthmaps,  depth_masks, noramls_gt, normal_masks, resized_image_gray = decompressed_images_from_camInfos_multiprocess_single_gpu(
-            cam_infos, args
+            cam_infos, args, context
         )
         
 
     camera_list = []
     for id, c in tqdm(
-        enumerate(cam_infos), total=len(cam_infos), disable=(utils.LOCAL_RANK != 0)
+        enumerate(cam_infos), total=len(cam_infos),
+        disable=(context.distributed.local_rank != 0)
     ):
         camera_list.append(
             loadCam(
                 args,
                 id,
                 c,
+                context,
                 decompressed_image=decompressed_images[id],
                 return_image=False,
                 depth_reliables = depth_reliables[id], 
@@ -360,8 +368,8 @@ def cameraList_from_camInfos(cam_infos, args):
             )
         )
 
-    if utils.DEFAULT_GROUP.size() > 1:
-        torch.distributed.barrier(group=utils.DEFAULT_GROUP)
+    if group.size() > 1:
+        torch.distributed.barrier(group=group)
 
     return camera_list
 

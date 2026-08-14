@@ -5,8 +5,10 @@ import json
 from utils.loss_utils import l1_loss
 
 from torch.cuda import nvtx
-from scene import Scene, GaussianModel, SceneDataset
-from gaussian_renderer.workload_division import (
+from scene.gaussian_model import GaussianModel
+from scene.manager import Scene
+from scene.sampling import SceneDataset
+from gaussian_renderer.workload.strategies import (
     start_strategy_final,
     finish_strategy_final,
     DivisionStrategyHistoryFinal,
@@ -16,30 +18,38 @@ from gaussian_renderer.loss_distribution import (
     load_camera_from_cpu_to_all_gpu_for_eval,
     batched_loss_computation,
 )
-from utils.general_utils import prepare_output_and_logger, globally_sync_for_timer
+from utils.general_utils import prepare_output_and_logger
 import utils.general_utils as utils
 from utils.timer import Timer, End2endTimer
 from tqdm import tqdm
 from utils.image_utils import psnr
 import torch.distributed as dist
+from training.batching import sample_camera_batch
+from training.losses import compute_flattening_loss
+from training.reporting import log_flattening_diagnostics
+from scene.gaussian_lifecycle import GaussianLifecycle
 import torchvision
 from os import makedirs
 import cv2
 import numpy as np
 from utils.loss_utils import ssim
 from lpipsPyTorch import lpips
-from gaussian_renderer import distributed_preprocess3dgs_and_all2all_final, render_final, render_simp
+from gaussian_renderer.pipeline import (
+    distributed_preprocess3dgs_and_all2all_final,
+    render_final,
+    render_simp,
+)
 
 _FINITE_CHECK = os.environ.get("BLITZGS_FINITE_CHECK", "0") == "1"
 
-def _finite_check(gaussians, label, iteration):
+def _finite_check(gaussians, label, iteration, context):
     if not _FINITE_CHECK:
         return
     for name, t in (("_xyz", gaussians._xyz), ("_scaling", gaussians._scaling),
                     ("_rotation", gaussians._rotation), ("_opacity", gaussians._opacity)):
         if not torch.isfinite(t).all():
             bad = (~torch.isfinite(t)).sum().item()
-            raise RuntimeError(f"[finite_check {label} iter={iteration} rank={utils.LOCAL_RANK}] "
+            raise RuntimeError(f"[finite_check {label} iter={iteration} rank={context.distributed.local_rank}] "
                                f"{name} has {bad} non-finite values (shape={tuple(t.shape)})")
 
 def visualize_scalars(scalar_tensor: torch.Tensor) -> np.ndarray:
@@ -57,48 +67,23 @@ def visualize_scalars(scalar_tensor: torch.Tensor) -> np.ndarray:
     return cv2.cvtColor(cv2.applyColorMap(scalar_tensor, cv2.COLORMAP_INFERNO), cv2.COLOR_BGR2RGB)
 
 
-def compute_flattening_loss(gaussians, opt_args, batch_size):
-    """Apply the PGSR minimum-axis prior once per Gaussian shard."""
-    scales = gaussians.get_scaling
-    if opt_args.scale_loss_weight <= 0:
-        zero = scales.sum() * 0.0
-        return zero, zero.detach(), zero.detach()
-
-    sorted_scales = torch.sort(scales, dim=-1).values
-    min_scales = sorted_scales[:, 0]
-
-    global_count = torch.tensor(
-        min_scales.numel(), dtype=torch.long, device=min_scales.device
-    )
-    if utils.WORLD_SIZE > 1:
-        dist.all_reduce(global_count, op=dist.ReduceOp.SUM, group=utils.DEFAULT_GROUP)
-
-    global_count = global_count.clamp_min(1).to(min_scales.dtype)
-    loss = opt_args.scale_loss_weight * batch_size * min_scales.sum() / global_count
-    if min_scales.numel() == 0:
-        zero = loss.detach()
-        return loss, zero, zero
-
-    local_flat_ratio = (
-        min_scales / sorted_scales[:, 1].clamp_min(1e-8)
-    ).mean()
-    return loss, min_scales.mean().detach(), local_flat_ratio.detach()
-
-
-def training(dataset_args, opt_args, pipe_args, args, log_file):
+def training(dataset_args, opt_args, pipe_args, args, log_file, context):
+    distributed = context.distributed
+    group = distributed.default_group
 
     # Init auxiliary tools
-    timers = Timer(args)
-    utils.set_timers(timers)
-    prepare_output_and_logger(dataset_args)
-    utils.log_cpu_memory_usage("at the beginning of training")
+    timers = Timer(args, context)
+    context.timers = timers
+    prepare_output_and_logger(dataset_args, context)
+    utils.log_cpu_memory_usage("at the beginning of training", context)
     start_from_this_iteration = 1
 
     # Init parameterized scene (standard 3DGS init)
-    gaussians = GaussianModel(dataset_args.sh_degree)
+    gaussians = GaussianModel(dataset_args.sh_degree, context)
+    lifecycle = GaussianLifecycle(gaussians)
     
     with torch.no_grad():
-        scene = Scene(args, gaussians, args.load_iteration)
+        scene = Scene(args, gaussians, context, args.load_iteration)
         gaussians.training_setup(opt_args)
         
         # Per-camera culling initialization
@@ -106,20 +91,20 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
             gaussians.init_culling(len(scene.getTrainCameras()))
             
         if args.start_checkpoint != "":
-            model_params, start_from_this_iteration = utils.load_checkpoint(args)
+            model_params, start_from_this_iteration = utils.load_checkpoint(args, context)
             gaussians.restore(model_params, opt_args)
-            utils.print_rank_0("Restored from checkpoint: {}".format(args.start_checkpoint))
+            context.print_rank_0("Restored from checkpoint: {}".format(args.start_checkpoint))
             log_file.write("Restored from checkpoint: {}\n".format(args.start_checkpoint))
 
         scene.log_scene_info_to_file(log_file, "Scene Info Before Training")
-    utils.check_initial_gpu_memory_usage("after init and before training loop")
+    utils.check_initial_gpu_memory_usage("after init and before training loop", context)
 
-    train_dataset = SceneDataset(scene.getTrainCameras())
+    train_dataset = SceneDataset(scene.getTrainCameras(), context)
     if args.adjust_strategy_warmp_iterations == -1:
         args.adjust_strategy_warmp_iterations = len(train_dataset.cameras)
 
     strategy_history = DivisionStrategyHistoryFinal(
-        train_dataset, utils.DEFAULT_GROUP.size(), utils.DEFAULT_GROUP.rank()
+        train_dataset, group.size(), group.rank(), context
     )
 
     background = None
@@ -132,7 +117,7 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
     progress_bar = tqdm(
         range(1, opt_args.iterations + 1),
         desc="Training progress",
-        disable=(utils.LOCAL_RANK != 0),
+        disable=(context.distributed.local_rank != 0),
     )
     progress_bar.update(start_from_this_iteration - 1)
     num_trained_batches = 0
@@ -152,7 +137,7 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
         if iteration // args.bsz % 30 == 0:
             progress_bar.set_postfix({"Loss": f"{ema_loss_for_log:.{7}f}"})
         progress_bar.update(args.bsz)
-        utils.set_cur_iter(iteration)
+        context.iteration = iteration
         gaussians.update_learning_rate(iteration)
         num_trained_batches += 1
         timers.clear()
@@ -163,24 +148,21 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
         if utils.check_update_at_this_iter(iteration, args.bsz, 1000, 0):
             gaussians.oneupSHdegree()
 
-        if args.local_sampling:
-            assert args.bsz % utils.WORLD_SIZE == 0
-            batched_cameras_idx = train_dataset.get_batched_cameras_idx(args.bsz // utils.WORLD_SIZE)
-            batched_all_cameras_idx = torch.zeros((utils.WORLD_SIZE, len(batched_cameras_idx)), device="cuda", dtype=int)
-            batched_cameras_idx = torch.tensor(batched_cameras_idx, device="cuda", dtype=int)
-            torch.distributed.all_gather_into_tensor(batched_all_cameras_idx, batched_cameras_idx, group=utils.DEFAULT_GROUP)
-            batched_all_cameras_idx = batched_all_cameras_idx.cpu().numpy().squeeze()
-            batched_cameras = train_dataset.get_batched_cameras_from_idx(batched_all_cameras_idx)
-        else:
-            batched_cameras, batched_nearest_cameras = train_dataset.get_batched_cameras(args.bsz)
+        camera_batch = sample_camera_batch(train_dataset, args, context)
+        batched_cameras = camera_batch.cameras
+        batched_nearest_cameras = camera_batch.nearest_cameras
 
         with torch.no_grad():
             timers.start("prepare_strategies")
-            batched_strategies, gpuid2tasks = start_strategy_final(batched_cameras, strategy_history)
+            batched_strategies, gpuid2tasks = start_strategy_final(
+                batched_cameras, strategy_history, context
+            )
             timers.stop("prepare_strategies")
 
             timers.start("load_cameras")
-            load_camera_from_cpu_to_all_gpu(batched_cameras, batched_strategies, gpuid2tasks)
+            load_camera_from_cpu_to_all_gpu(
+                batched_cameras, batched_strategies, gpuid2tasks, context
+            )
             timers.stop("load_cameras")
 
         batched_voxel_mask =[None for _ in batched_cameras]
@@ -201,17 +183,26 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
             mode="train",
             return_plane = False,
             iterations = iteration,
+            context=context,
         )
         
-        batched_image, batched_compute_locally, batched_out_all_map, batched_out_observe, batched_out_plane_depth, batched_return_dict, batched_return_dict_nearest = render_final(
+        render_result = render_final(
             batched_cameras,
-            batched_screenspace_pkg, 
-            batched_strategies, 
-            gaussians, 
-            batched_cameras_nearest = batched_nearest_cameras
+            batched_screenspace_pkg,
+            batched_strategies,
+            context,
+            tile_size=16,
+            batched_cameras_nearest=batched_nearest_cameras,
         )
+        batched_image = render_result.rendered_images
+        batched_compute_locally = render_result.computed_locally
+        batched_out_all_map = render_result.all_maps
+        batched_out_observe = render_result.observations
+        batched_out_plane_depth = render_result.plane_depths
+        batched_return_dict = render_result.cameras
+        batched_return_dict_nearest = render_result.nearest_cameras
         
-        batch_statistic_collector = [cuda_args["stats_collector"] for cuda_args in batched_screenspace_pkg["batched_cuda_args"]]
+        batch_statistic_collector = [cuda_args["stats_collector"] for cuda_args in batched_screenspace_pkg.cuda_args]
         
         loss_sum, batched_losses = batched_loss_computation(
             batched_image,
@@ -221,6 +212,7 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
             batch_statistic_collector,
             iterations=iteration,
             opt=opt_args,
+            context=context,
         )
 
         flattening_loss = gaussians.get_scaling.sum() * 0.0
@@ -228,39 +220,40 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
         flat_ratio = flattening_loss.detach()
         if iteration > opt_args.scale_loss_from_iter:
             flattening_loss, mean_min_scale, flat_ratio = compute_flattening_loss(
-                gaussians, opt_args, args.bsz
+                gaussians, opt_args, args.bsz, context
             )
             loss_sum = loss_sum + flattening_loss
 
         log_flattening = utils.check_update_at_this_iter(
             iteration, args.bsz, args.log_interval, 1
         )
-        if utils.LOCAL_RANK == 0 and log_flattening:
-            log_file.write(
-                "[FlatGS iter={}] local_loss={:.8f} local_mean_min_scale={:.8f} "
-                "local_min_to_mid_ratio={:.8f}\n".format(
-                    iteration,
-                    flattening_loss.detach().item(),
-                    mean_min_scale.item(),
-                    flat_ratio.item(),
-                )
+        if distributed.local_rank == 0 and log_flattening:
+            log_flattening_diagnostics(
+                log_file,
+                iteration,
+                flattening_loss,
+                mean_min_scale,
+                flat_ratio,
             )
 
         timers.start("backward")
         loss_sum.backward()
         timers.stop("backward")
-        utils.check_initial_gpu_memory_usage("after backward")
+        utils.check_initial_gpu_memory_usage("after backward", context)
 
         with torch.no_grad():
-            globally_sync_for_timer()
+            context.sync_for_timer()
             timers.start("finish_strategy_final")
-            finish_strategy_final(batched_cameras, strategy_history, batched_strategies, batch_statistic_collector)
+            finish_strategy_final(
+                batched_cameras, strategy_history, batched_strategies,
+                batch_statistic_collector, context
+            )
             timers.stop("finish_strategy_final")
 
             timers.start("sync_loss_and_log")
             batched_losses = torch.tensor(batched_losses, device="cuda")
-            if utils.DEFAULT_GROUP.size() > 1:
-                dist.all_reduce(batched_losses, op=dist.ReduceOp.SUM, group=utils.DEFAULT_GROUP)
+            if group.size() > 1:
+                dist.all_reduce(batched_losses, op=dist.ReduceOp.SUM, group=group)
             batched_loss = (1.0 - args.lambda_dssim) * batched_losses[:, 0] + args.lambda_dssim * (1.0 - batched_losses[:, 1])
             batched_loss_cpu = batched_loss.cpu().numpy()
             ema_loss_for_log = batched_loss_cpu.mean() if ema_loss_for_log is None else 0.6 * ema_loss_for_log + 0.4 * batched_loss_cpu.mean()
@@ -272,7 +265,10 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
             timers.stop("sync_loss_and_log")
 
             end2end_timers.stop()
-            training_report(iteration, l1_loss, args.test_iterations, scene, pipe_args, background, args.backend, dataset_args.model_path)
+            training_report(
+                iteration, l1_loss, args.test_iterations, scene, pipe_args,
+                background, args.backend, dataset_args.model_path, context
+            )
             end2end_timers.start()
 
             # LOD diagnostics
@@ -281,7 +277,7 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
                     and diag_interval > 0
                     and gaussians.octree is not None
                     and (iteration // diag_interval) != ((iteration - args.bsz) // diag_interval)
-                    and utils.LOCAL_RANK == 0):
+                    and distributed.local_rank == 0):
                 n_kept = getattr(gaussians, '_lod_last_kept', None)
                 n_total = getattr(gaussians, '_lod_last_total', None)
                 active = gaussians.octree.get_active_level(iteration)
@@ -321,18 +317,10 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
                         log_file.write(probe_line + "\n")
 
             if iteration < opt_args.densify_until_iter:
-                batched_viewspace_points = batched_screenspace_pkg.get(
-                    "batched_locally_preprocessed_mean2D", []
-                )
-                batched_visibility_filter = batched_screenspace_pkg.get(
-                    "batched_locally_preprocessed_visibility_filter", []
-                )
-                batched_radii = batched_screenspace_pkg.get(
-                    "batched_locally_preprocessed_radii", []
-                )
-                batched_lod_masks = batched_screenspace_pkg.get(
-                    "batched_lod_masks", []
-                )
+                batched_viewspace_points = batched_screenspace_pkg.locally_preprocessed_mean2d
+                batched_visibility_filter = batched_screenspace_pkg.locally_preprocessed_visibility
+                batched_radii = batched_screenspace_pkg.locally_preprocessed_radii
+                batched_lod_masks = batched_screenspace_pkg.lod_masks
 
                 # 1. Accumulate point statistics over the batch
                 for i, camera in enumerate(batched_cameras):
@@ -373,23 +361,23 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
 
                     _n_before_local = int(gaussians.get_xyz.shape[0])
                     _n_before_total = _n_before_local
-                    if utils.WORLD_SIZE > 1:
+                    if distributed.world_size > 1:
                         _t = torch.tensor([_n_before_local], dtype=torch.long, device="cuda")
                         dist.all_reduce(_t, op=dist.ReduceOp.SUM)
                         _n_before_total = int(_t.item())
 
-                    gaussians.densify_and_prune(opt_args.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold)
-                    _finite_check(gaussians, "after_densify", iteration)
+                    lifecycle.densify_and_prune(opt_args.densify_grad_threshold, 0.005, scene.cameras_extent, size_threshold)
+                    _finite_check(gaussians, "after_densify", iteration, context)
 
                     _n_after_local = int(gaussians.get_xyz.shape[0])
                     _n_after_total = _n_after_local
-                    if utils.WORLD_SIZE > 1:
+                    if distributed.world_size > 1:
                         _t = torch.tensor([_n_after_local], dtype=torch.long, device="cuda")
                         dist.all_reduce(_t, op=dist.ReduceOp.SUM)
                         _n_after_total = int(_t.item())
                     _delta = _n_after_total - _n_before_total
                     _sign = "+" if _delta >= 0 else ""
-                    if utils.LOCAL_RANK == 0:
+                    if distributed.local_rank == 0:
                         _msg = (
                             "[GSCount iter={}] before={} after={} delta={}{} "
                             "(local before={} after={})\n"
@@ -400,24 +388,24 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
                         print(_msg, end="")
                         log_file.write(_msg)
 
-                    if utils.WORLD_SIZE > 1:
-                        gaussians.redistribute_gaussians()
-                    _finite_check(gaussians, "after_redistribute", iteration)
+                    if distributed.world_size > 1:
+                        lifecycle.redistribute()
+                    _finite_check(gaussians, "after_redistribute", iteration, context)
 
             if (opt_args.use_ms_culling
                     and (iteration <= opt_args.simp_iteration1 < iteration + args.bsz)):
-                gaussians.culling_with_interesction_sampling(scene, render_simp, iteration, opt_args, pipe_args, background)
-                if utils.WORLD_SIZE > 1:
-                    gaussians.redistribute_gaussians()
-                utils.print_rank_0(f"[simp1 iter={iteration}] new N={gaussians._xyz.shape[0]}")
+                lifecycle.cull_by_sampling(scene, render_simp, iteration, opt_args, pipe_args, background)
+                if distributed.world_size > 1:
+                    lifecycle.redistribute()
+                context.print_rank_0(f"[simp1 iter={iteration}] new N={gaussians._xyz.shape[0]}")
 
             if (opt_args.use_ms_culling
                     and (iteration <= opt_args.simp_iteration2 < iteration + args.bsz)):
-                gaussians.culling_with_interesction_preserving(scene, render_simp, iteration, opt_args, pipe_args, background)
-                gaussians.prune_points(gaussians.get_opacity.squeeze() < opt_args.min_opacity)
-                if utils.WORLD_SIZE > 1:
-                    gaussians.redistribute_gaussians()
-                utils.print_rank_0(f"[simp2 iter={iteration}] new N={gaussians._xyz.shape[0]}")
+                lifecycle.cull_preserving_intersections(scene, render_simp, iteration, opt_args, pipe_args, background)
+                lifecycle.prune(gaussians.get_opacity.squeeze() < opt_args.min_opacity)
+                if distributed.world_size > 1:
+                    lifecycle.redistribute()
+                context.print_rank_0(f"[simp2 iter={iteration}] new N={gaussians._xyz.shape[0]}")
 
             mid_phase3 = (opt_args.simp_iteration2 + opt_args.iterations) // 2
             if opt_args.use_ms_culling and (iteration <= mid_phase3 < iteration + args.bsz):
@@ -435,7 +423,7 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
                 end2end_timers.stop()
                 for save_iteration in matched_save_iterations:
                     end2end_timers.print_time(log_file, save_iteration)
-                    utils.print_rank_0("\n[ITER {}] Saving Gaussians".format(save_iteration))
+                    context.print_rank_0("\n[ITER {}] Saving Gaussians".format(save_iteration))
                     log_file.write("[ITER {}] Saving Gaussians\n".format(save_iteration))
                     scene.save(save_iteration)
                     saved_milestones.add(save_iteration)
@@ -443,16 +431,17 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
 
             if any([iteration <= checkpoint_iteration < iteration + args.bsz for checkpoint_iteration in args.checkpoint_iterations]):
                 end2end_timers.stop()
-                utils.print_rank_0("\n[ITER {}] Saving Checkpoint".format(iteration))
+                context.print_rank_0("\n[ITER {}] Saving Checkpoint".format(iteration))
                 log_file.write("[ITER {}] Saving Checkpoint\n".format(iteration))
                 save_folder = scene.model_path + "/checkpoints/" + str(iteration) + "/"
-                if utils.DEFAULT_GROUP.rank() == 0:
+                if group.rank() == 0:
                     os.makedirs(save_folder, exist_ok=True)
-                if utils.DEFAULT_GROUP.size() > 1:
-                    torch.distributed.barrier(group=utils.DEFAULT_GROUP)
+                if group.size() > 1:
+                    torch.distributed.barrier(group=group)
                 torch.save(
-                    (gaussians.capture(), iteration + args.bsz),
-                    save_folder + "/chkpnt_ws=" + str(utils.WORLD_SIZE) + "_rk=" + str(utils.GLOBAL_RANK) + ".pth",
+                    (lifecycle.capture(), iteration + args.bsz),
+                    save_folder + "/chkpnt_ws=" + str(distributed.world_size)
+                    + "_rk=" + str(distributed.global_rank) + ".pth",
                 )
                 end2end_timers.start()
 
@@ -473,13 +462,9 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
                             param.grad /= args.bsz
                 if not args.stop_update_param:
                     if gaussians.optimizer.__class__.__name__ == "SparseGaussianAdam":
-                        visibility = batched_screenspace_pkg.get(
-                            "sum_batched_locally_preprocessed_visibility_filter_int", None
-                        )
+                        visibility = batched_screenspace_pkg.summed_visibility
                         if visibility is None:
-                            vis_list = batched_screenspace_pkg.get(
-                                "batched_locally_preprocessed_visibility_filter", []
-                            )
+                            vis_list = batched_screenspace_pkg.locally_preprocessed_visibility
                             if len(vis_list) > 0:
                                 visibility = torch.sum(
                                     torch.stack([x.int() for x in vis_list]), dim=0
@@ -516,7 +501,7 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
                 viewpoint_cam.invdepthmap = None
         if args.nsys_profile:
             nvtx.range_pop()
-        if utils.check_enable_python_timer():
+        if context.python_timer_enabled():
             timers.printTimers(iteration, mode="sum")
         log_file.flush()
 
@@ -544,14 +529,14 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
     # Final Gaussian count summary (local shard and global total).
     _n_final_local = int(gaussians.get_xyz.shape[0])
     _n_final_total = _n_final_local
-    if utils.WORLD_SIZE > 1:
+    if distributed.world_size > 1:
         _t = torch.tensor([_n_final_local], dtype=torch.long, device="cuda")
         dist.all_reduce(_t, op=dist.ReduceOp.SUM)
         _n_final_total = int(_t.item())
     _final_msg = "[GSCount final] local={} total={}\n".format(
         _n_final_local, _n_final_total
     )
-    if utils.LOCAL_RANK == 0:
+    if distributed.local_rank == 0:
         print(_final_msg, end="")
     log_file.write(_final_msg)
 
@@ -561,16 +546,21 @@ def training(dataset_args, opt_args, pipe_args, args, log_file):
     progress_bar.close()
 
 
-def training_report(iteration, l1_loss, testing_iterations, scene: Scene, pipe_args, background, backend, model_path):
-    args = utils.get_args()
-    log_file = utils.get_log_file()
+def training_report(iteration, l1_loss, testing_iterations, scene: Scene,
+                    pipe_args, background, backend, model_path, context):
+    args = context.args
+    log_file = context.logger
+    distributed = context.distributed
+    group = distributed.default_group
     
     while len(testing_iterations) > 0 and iteration > testing_iterations[0]:
         testing_iterations.pop(0)
         
-    if len(testing_iterations) > 0 and utils.check_update_at_this_iter(iteration, utils.get_args().bsz, testing_iterations[0], 0):
+    if len(testing_iterations) > 0 and utils.check_update_at_this_iter(
+        iteration, args.bsz, testing_iterations[0], 0
+    ):
         testing_iterations.pop(0)
-        utils.print_rank_0("\n[ITER {}] Start Testing".format(iteration))
+        context.print_rank_0("\n[ITER {}] Start Testing".format(iteration))
 
         validation_configs = (
             {"name": "test", "cameras": scene.getTestCameras(), "num_cameras": len(scene.getTestCameras())},
@@ -594,23 +584,36 @@ def training_report(iteration, l1_loss, testing_iterations, scene: Scene, pipe_a
                 l1_test = torch.scalar_tensor(0.0, device="cuda")
                 psnr_test = torch.scalar_tensor(0.0, device="cuda")
                 num_cameras = config["num_cameras"] 
-                eval_dataset = SceneDataset(config["cameras"])
-                strategy_history = DivisionStrategyHistoryFinal(eval_dataset, utils.DEFAULT_GROUP.size(), utils.DEFAULT_GROUP.rank())
+                eval_dataset = SceneDataset(config["cameras"], context)
+                strategy_history = DivisionStrategyHistoryFinal(
+                    eval_dataset, group.size(), group.rank(), context
+                )
                 
                 for idx in range(1, num_cameras + 1, args.bsz):
                     num_camera_to_load = min(args.bsz, num_cameras - idx + 1)
                     if args.local_sampling:
-                        batched_cameras_idx = eval_dataset.get_batched_cameras_idx(args.bsz // utils.WORLD_SIZE)
-                        batched_all_cameras_idx = torch.zeros((utils.WORLD_SIZE, len(batched_cameras_idx)), device="cuda", dtype=int)
+                        batched_cameras_idx = eval_dataset.get_batched_cameras_idx(
+                            args.bsz // distributed.world_size
+                        )
+                        batched_all_cameras_idx = torch.zeros(
+                            (distributed.world_size, len(batched_cameras_idx)),
+                            device="cuda", dtype=int
+                        )
                         batched_cameras_idx = torch.tensor(batched_cameras_idx, device="cuda", dtype=int)
-                        torch.distributed.all_gather_into_tensor(batched_all_cameras_idx, batched_cameras_idx, group=utils.DEFAULT_GROUP)
-                        batched_all_cameras_idx = batched_all_cameras_idx.cpu().numpy().squeeze()
-                        batched_cameras, _ = eval_dataset.get_batched_cameras_from_idx(batched_all_cameras_idx)
+                        torch.distributed.all_gather_into_tensor(
+                            batched_all_cameras_idx, batched_cameras_idx, group=group
+                        )
+                        batched_all_cameras_idx = batched_all_cameras_idx.cpu().numpy().reshape(-1)
+                        batched_cameras = eval_dataset.get_batched_cameras_from_idx(batched_all_cameras_idx)
                     else:
                         batched_cameras, _ = eval_dataset.get_batched_cameras(num_camera_to_load , eval=True)
                         
-                    batched_strategies, gpuid2tasks = start_strategy_final(batched_cameras, strategy_history)
-                    load_camera_from_cpu_to_all_gpu_for_eval(batched_cameras, batched_strategies, gpuid2tasks)
+                    batched_strategies, gpuid2tasks = start_strategy_final(
+                        batched_cameras, strategy_history, context
+                    )
+                    load_camera_from_cpu_to_all_gpu_for_eval(
+                        batched_cameras, batched_strategies, gpuid2tasks, context
+                    )
 
                     batched_voxel_mask =[None for _ in batched_cameras]
                     batched_nearest_voxel_mask=[None for _ in batched_cameras]
@@ -626,11 +629,19 @@ def training_report(iteration, l1_loss, testing_iterations, scene: Scene, pipe_a
                         batched_nearest_cameras = batched_nearest_cameras,
                         batched_nearest_voxel_mask = batched_nearest_voxel_mask,
                         mode="test",
+                        context=context,
                     )
                     
-                    batched_image, batched_compute_locally, batched_out_all_map, batched_out_observe, batched_out_plane_depth, batched_return_dict, _ = render_final(
-                        batched_cameras, batched_screenspace_pkg, batched_strategies, scene.gaussians, batched_nearest_cameras
+                    render_result = render_final(
+                        batched_cameras,
+                        batched_screenspace_pkg,
+                        batched_strategies,
+                        context,
+                        tile_size=16,
+                        batched_cameras_nearest=batched_nearest_cameras,
                     )
+                    batched_image = render_result.rendered_images
+                    batched_return_dict = render_result.cameras
                     
                     for camera_id, (image, gt_camera, render_pkg) in enumerate(zip(batched_image, batched_cameras, batched_return_dict)):
                         # Ensure reduction inputs are always valid CUDA tensors.
@@ -641,16 +652,16 @@ def training_report(iteration, l1_loss, testing_iterations, scene: Scene, pipe_a
                                 return torch.zeros(shape, device="cuda", dtype=torch.float32)
                             return x
 
-                        depth = _ensure_cuda_tensor(render_pkg.get("plane_depth"), (1, h, w))
-                        normal = _ensure_cuda_tensor(render_pkg.get("rendered_normal"), (3, h, w))
-                        rendered_distance = _ensure_cuda_tensor(render_pkg.get("rendered_distance"), (1, h, w))
+                        depth = _ensure_cuda_tensor(render_pkg.plane_depth, (1, h, w))
+                        normal = _ensure_cuda_tensor(render_pkg.rendered_normal, (3, h, w))
+                        rendered_distance = _ensure_cuda_tensor(render_pkg.rendered_distance, (1, h, w))
                         image = _ensure_cuda_tensor(image, tuple(gt_camera.original_image.shape))
 
-                        if utils.DEFAULT_GROUP.size() > 1:
-                            torch.distributed.all_reduce(depth, op=dist.ReduceOp.SUM, group=utils.DEFAULT_GROUP)
-                            torch.distributed.all_reduce(rendered_distance, op=dist.ReduceOp.SUM, group=utils.DEFAULT_GROUP)
-                            torch.distributed.all_reduce(image, op=dist.ReduceOp.SUM, group=utils.DEFAULT_GROUP)
-                            torch.distributed.all_reduce(normal, op=dist.ReduceOp.SUM, group=utils.DEFAULT_GROUP)
+                        if group.size() > 1:
+                            torch.distributed.all_reduce(depth, op=dist.ReduceOp.SUM, group=group)
+                            torch.distributed.all_reduce(rendered_distance, op=dist.ReduceOp.SUM, group=group)
+                            torch.distributed.all_reduce(image, op=dist.ReduceOp.SUM, group=group)
+                            torch.distributed.all_reduce(normal, op=dist.ReduceOp.SUM, group=group)
 
                         image = torch.clamp(image, 0.0, 1.0)
                         gt_image = torch.clamp(gt_camera.original_image / 255.0, 0.0, 1.0)
@@ -659,7 +670,7 @@ def training_report(iteration, l1_loss, testing_iterations, scene: Scene, pipe_a
                             l1_test += l1_loss(image, gt_image).mean().double()
                             psnr_test += psnr(image, gt_image).mean().double()
 
-                        if utils.GLOBAL_RANK == 0:
+                        if distributed.global_rank == 0:
                             depth = depth.detach().cpu().numpy().squeeze(0)
                             depth_i = (depth - depth.min()) / (depth.max() - depth.min() + 1e-20)
                             depth_i = (depth_i * 255).clip(0, 255).astype(np.uint8)
@@ -685,7 +696,7 @@ def training_report(iteration, l1_loss, testing_iterations, scene: Scene, pipe_a
                         
                 psnr_test /= num_cameras
                 l1_test /= num_cameras
-                utils.print_rank_0("\n[ITER {}] Evaluating {}: L1 {} PSNR {}, images {}, ".format(iteration, config["name"], l1_test, psnr_test, num_cameras))
+                context.print_rank_0("\n[ITER {}] Evaluating {}: L1 {} PSNR {}, images {}, ".format(iteration, config["name"], l1_test, psnr_test, num_cameras))
                 log_file.write("[ITER {}] Evaluating {}: L1 {} PSNR {}\n".format(iteration, config["name"], l1_test, psnr_test))
 
         torch.cuda.empty_cache()

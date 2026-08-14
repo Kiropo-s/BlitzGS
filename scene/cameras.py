@@ -13,8 +13,6 @@ import torch
 from torch import nn
 import numpy as np
 from utils.graphics_utils import getWorld2View2, getProjectionMatrix, fov2focal
-from utils.general_utils import get_args, get_log_file
-import utils.general_utils as utils
 import time
 import os, cv2
 
@@ -40,6 +38,7 @@ class Camera(nn.Module):
         noraml_gt = None,
         depth_mask = None,
         resized_image_gray = None ,
+        context=None,
         trans=np.array([0.0, 0.0, 0.0]),
         scale=1.0,
     ):
@@ -65,13 +64,16 @@ class Camera(nn.Module):
 
         self.image_name = image_name
 
-        args = get_args()
-        log_file = get_log_file()
+        if context is None:
+            raise ValueError("Camera requires an explicit RuntimeContext")
+        args = context.args
+        log_file = context.logger
 
         if args.time_image_loading:
             start_time = time.time()
 
-        if utils.should_store_camera_image(uid, args):
+        from utils.general_utils import should_store_camera_image
+        if should_store_camera_image(uid, args, context):
             # load to cpu
             if image is not None:
                 self.original_image_backup = image.contiguous()
@@ -98,7 +100,8 @@ class Camera(nn.Module):
                     # self.invdepthmap_backup[self.depth_mask.unsqueeze(0) == 0] = 0
         else:
             self.original_image_backup = None
-            self.image_height, self.image_width = utils.get_img_size()
+            layout = context.image_layout
+            self.image_height, self.image_width = layout.height, layout.width
 
         if args.time_image_loading:
             log_file.write(f"Image processing in {time.time() - start_time} seconds\n")

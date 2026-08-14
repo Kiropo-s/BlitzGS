@@ -16,7 +16,6 @@ import torch
 import torch.multiprocessing as tmp
 import torchvision.transforms.functional as tf
 from utils.loss_utils import ssim
-from utils.general_utils import set_args
 from lpipsPyTorch import lpips
 import json
 from tqdm import tqdm

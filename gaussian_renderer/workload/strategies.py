@@ -4,6 +4,7 @@ import torch
 import time
 import utils.general_utils as utils
 import diff_gaussian_rasterization_f
+from utils.registry import AlgorithmRegistry
 
 ########################## Utility Functions ##########################
 
@@ -22,11 +23,11 @@ def interval_to_strategy_str(interval):
     return f"T:{interval[0]},{interval[1]}"
 
 
-def get_tile_pixel_range(j, i, image_width, image_height):
-    pix_minx = i * utils.BLOCK_X
-    pix_miny = j * utils.BLOCK_Y
-    pix_maxx = min((i + 1) * utils.BLOCK_X, image_width)
-    pix_maxy = min((j + 1) * utils.BLOCK_Y, image_height)
+def get_tile_pixel_range(j, i, image_width, image_height, block_x=16, block_y=16):
+    pix_minx = i * block_x
+    pix_miny = j * block_y
+    pix_maxx = min((i + 1) * block_x, image_width)
+    pix_maxy = min((j + 1) * block_y, image_height)
     return pix_minx, pix_miny, pix_maxx, pix_maxy
 
 
@@ -43,30 +44,33 @@ def division_pos_to_global_strategy_str(division_pos):
     return ",".join(map(str, division_pos))
 
 
-def get_evenly_division_pos(camera):
-    tile_x = (camera.image_width + utils.BLOCK_X - 1) // utils.BLOCK_X
-    tile_y = (camera.image_height + utils.BLOCK_Y - 1) // utils.BLOCK_Y
+def get_evenly_division_pos(camera, context):
+    layout = context.image_layout
+    tile_x = (camera.image_width + layout.block_x - 1) // layout.block_x
+    tile_y = (camera.image_height + layout.block_y - 1) // layout.block_y
     tile_num = tile_x * tile_y
 
     # return division_pos # format:[0, d1, d2, ..., tile_num]
-    if tile_num % utils.MP_GROUP.size() == 0:
-        cnt = tile_num // utils.MP_GROUP.size()
+    group = context.distributed.default_group
+    if tile_num % group.size() == 0:
+        cnt = tile_num // group.size()
     else:
-        cnt = tile_num // utils.MP_GROUP.size() + 1
-    division_pos = [cnt * i for i in range(utils.MP_GROUP.size())] + [tile_num]
+        cnt = tile_num // group.size() + 1
+    division_pos = [cnt * i for i in range(group.size())] + [tile_num]
     return division_pos
 
 
-def get_evenly_global_strategy_str(camera):
-    division_pos = get_evenly_division_pos(camera)
+def get_evenly_global_strategy_str(camera, context):
+    division_pos = get_evenly_division_pos(camera, context)
     return division_pos_to_global_strategy_str(division_pos)
 
 
-def check_division_indices_globally_same(division_indices):
-    recevie = [None for _ in range(utils.MP_GROUP.size())]
-    torch.distributed.all_gather_object(recevie, division_indices, group=utils.MP_GROUP)
-    for i in range(utils.MP_GROUP.size()):
-        for j in range(utils.MP_GROUP.size()):
+def check_division_indices_globally_same(division_indices, context):
+    group = context.distributed.default_group
+    recevie = [None for _ in range(group.size())]
+    torch.distributed.all_gather_object(recevie, division_indices, group=group)
+    for i in range(group.size()):
+        for j in range(group.size()):
             assert (
                 recevie[i][j] == division_indices[j]
             ), f"check_division_indices_globally_save failed: {i} {j}"
@@ -94,8 +98,8 @@ def division_pos_heuristic(heuristic, tile_num, world_size, right=False):
     return division_pos
 
 
-def get_local_running_time_by_modes(stats_collector):
-    args = utils.get_args()
+def get_local_running_time_by_modes(stats_collector, context):
+    args = context.args
     local_running_time = 0
     for mode in args.image_distribution_config.local_running_time_mode:
         local_running_time += stats_collector.get(mode, 0.0)
@@ -114,12 +118,14 @@ class DivisionStrategy:
         tile_y,
         heuristic,
         workloads_division_mode,
+        context,
     ):
         self.camera = camera
         self.world_size = world_size
         self.rank = rank
         self.tile_x = tile_x
         self.tile_y = tile_y
+        self.context = context
 
         heuristic = heuristic.view(-1)
         self.division_pos = division_pos_heuristic(
@@ -210,9 +216,11 @@ class DivisionStrategyUniform(DivisionStrategy):
         tile_y,
         heuristic,
         workloads_division_mode,
+        context,
     ):
         super().__init__(
-            camera, world_size, rank, tile_x, tile_y, heuristic, workloads_division_mode
+            camera, world_size, rank, tile_x, tile_y, heuristic,
+            workloads_division_mode, context
         )
 
     def update_stats(self, global_running_times):
@@ -253,9 +261,11 @@ class DivisionStrategyDynamicAdjustment(DivisionStrategy):
         tile_y,
         heuristic,
         workloads_division_mode,
+        context,
     ):
         super().__init__(
-            camera, world_size, rank, tile_x, tile_y, heuristic, workloads_division_mode
+            camera, world_size, rank, tile_x, tile_y, heuristic,
+            workloads_division_mode, context
         )
 
         self.local_running_time = None
@@ -265,7 +275,7 @@ class DivisionStrategyDynamicAdjustment(DivisionStrategy):
         self.global_running_times = global_running_times
         self.local_running_time = global_running_times[self.rank]
 
-        timers = utils.get_timers()
+        timers = self.context.timers
         timers.start("[strategy.update_stats]update_heuristic")
         self.update_heuristic()
         timers.stop("[strategy.update_stats]update_heuristic")
@@ -328,12 +338,14 @@ class DivisionStrategyAsGrid:
         tile_y,
         heuristic,
         workloads_division_mode,
+        context,
     ):
         self.camera = camera
         self.world_size = world_size
         self.rank = rank
         self.tile_x = tile_x
         self.tile_y = tile_y
+        self.context = context
 
         # I should fisrt divide the x-axis(images are wide) and then divide the y-axis.
         # division_pos = (division_pos_ys, division_pos_xs)
@@ -382,11 +394,12 @@ class DivisionStrategyAsGrid:
             raise NotImplementedError
 
     @staticmethod
-    def get_default_division_pos(camera, world_size, rank, tile_x, tile_y):
+    def get_default_division_pos(camera, world_size, rank, tile_x, tile_y, context):
         grid_size_y, grid_size_x = DivisionStrategyAsGrid.get_grid_size(world_size)
 
-        tile_x = (camera.image_width + utils.BLOCK_X - 1) // utils.BLOCK_X
-        tile_y = (camera.image_height + utils.BLOCK_Y - 1) // utils.BLOCK_Y
+        layout = context.image_layout
+        tile_x = (camera.image_width + layout.block_x - 1) // layout.block_x
+        tile_y = (camera.image_height + layout.block_y - 1) // layout.block_y
 
         if tile_x % grid_size_x == 0:
             x_chunk_size = tile_x // grid_size_x
@@ -495,7 +508,7 @@ class DivisionStrategyAsGrid:
         self.global_running_times = global_running_times
         self.local_running_time = global_running_times[self.rank]
 
-        timers = utils.get_timers()
+        timers = self.context.timers
         timers.start("[strategy.update_stats]update_heuristic")
         self.update_heuristic()
         timers.stop("[strategy.update_stats]update_heuristic")
@@ -555,29 +568,29 @@ class DivisionStrategyAsGrid:
         min_time = min(self.global_running_times)
 
         if max_time - min_time > max_time * threshold:
-            return False
+            return True
 
-        return True
+        return False
 
 
-name2DivisionStrategy = {
-    "DivisionStrategyUniform": DivisionStrategyUniform,
-    "DivisionStrategyDynamicAdjustment": DivisionStrategyDynamicAdjustment,
-    "DivisionStrategyAsGrid": DivisionStrategyAsGrid,
-    "evaluation": DivisionStrategyUniform,
-}
+WORKLOAD_STRATEGIES = AlgorithmRegistry("workload strategy")
+WORKLOAD_STRATEGIES.register("uniform", DivisionStrategyUniform)
+WORKLOAD_STRATEGIES.register("dynamic_adjustment", DivisionStrategyDynamicAdjustment)
+WORKLOAD_STRATEGIES.register("grid", DivisionStrategyAsGrid)
 ########################## DivisionStrategyHistory ##########################
 
 
 class DivisionStrategyHistory:
-    def __init__(self, camera, world_size, rank, workloads_division_mode):
+    def __init__(self, camera, world_size, rank, workloads_division_mode, context):
         self.camera = camera
         self.world_size = world_size
         self.rank = rank
         self.workloads_division_mode = workloads_division_mode
+        self.context = context
 
-        self.tile_x = (camera.image_width + utils.BLOCK_X - 1) // utils.BLOCK_X
-        self.tile_y = (camera.image_height + utils.BLOCK_Y - 1) // utils.BLOCK_Y
+        layout = context.image_layout
+        self.tile_x = (camera.image_width + layout.block_x - 1) // layout.block_x
+        self.tile_y = (camera.image_height + layout.block_y - 1) // layout.block_y
         self.tile_num = self.tile_x * self.tile_y
 
         self.history = []
@@ -596,7 +609,7 @@ class DivisionStrategyHistory:
         self.history.append({"iteration": iteration, "strategy": strategy})
 
     def update_heuristic(self):
-        args = utils.get_args()
+        args = self.context.args
 
         if args.heuristic_decay == 0:
             self.accum_heuristic = self.working_strategy.heuristic
@@ -612,7 +625,7 @@ class DivisionStrategyHistory:
         )
 
     def start_strategy(self):
-        args = utils.get_args()
+        args = self.context.args
         with torch.no_grad():
             if (
                 args.stop_adjust_if_workloads_well_balanced
@@ -627,7 +640,8 @@ class DivisionStrategyHistory:
                 heuristic2use = self.accum_heuristic
                 self.current_heuristic = self.accum_heuristic
 
-            self.working_strategy = name2DivisionStrategy[self.workloads_division_mode](
+            strategy_type = WORKLOAD_STRATEGIES.get(self.workloads_division_mode)
+            self.working_strategy = strategy_type(
                 self.camera,
                 self.world_size,
                 self.rank,
@@ -635,14 +649,14 @@ class DivisionStrategyHistory:
                 self.tile_y,
                 heuristic2use,
                 self.workloads_division_mode,
+                self.context,
             )
-            self.working_iteration = utils.get_cur_iter()
+            self.working_iteration = self.context.iteration
         return self.working_strategy
 
     def finish_strategy(self):
         with torch.no_grad():
             self.update_heuristic()
-            # if utils.get_args().benchmark_stats:
             self.working_strategy.heuristic = None
             # Because the heuristic is of size (# of tiles, ) and takes up lots of memory if we keep it for every iteration.
             self.add(self.working_iteration, self.working_strategy)
@@ -662,15 +676,16 @@ class DivisionStrategyHistory:
 
 
 def get_division_strategy_history(
-    cameraId2StrategyHistory, viewpoint_cam, workloads_division_mode
+    cameraId2StrategyHistory, viewpoint_cam, workloads_division_mode, context
 ):
-    args = utils.get_args()
     if viewpoint_cam.uid not in cameraId2StrategyHistory:
+        group = context.distributed.default_group
         cameraId2StrategyHistory[viewpoint_cam.uid] = DivisionStrategyHistory(
             viewpoint_cam,
-            utils.MP_GROUP.size(),
-            utils.MP_GROUP.rank(),
+            group.size(),
+            group.rank(),
             workloads_division_mode,
+            context,
         )
     return cameraId2StrategyHistory[viewpoint_cam.uid]
 
@@ -679,7 +694,8 @@ def get_division_strategy_history(
 class DivisionStrategyFinal:
 
     def __init__(
-        self, camera, world_size, gpu_ids, division_pos, gpu_for_this_camera_tilelr
+        self, camera, world_size, gpu_ids, division_pos, gpu_for_this_camera_tilelr,
+        context,
     ):
         assert world_size > 0, "The world_size must be greater than 0."
         assert (
@@ -690,7 +706,7 @@ class DivisionStrategyFinal:
         ), "The number of division_pos must be equal to the world_size+1."
         assert division_pos[0] == 0, "The first element of division_pos must be 0."
         assert (
-            division_pos[-1] == utils.TILE_Y
+            division_pos[-1] == context.image_layout.tile_y
         ), "The last element of division_pos must be equal to the total number of tiles."
         for i in range(1, len(division_pos)):
             assert (
@@ -706,8 +722,10 @@ class DivisionStrategyFinal:
         self.camera = camera
         self.world_size = world_size
         self.gpu_ids = gpu_ids
-        if utils.GLOBAL_RANK in gpu_ids:
-            self.rank = gpu_ids.index(utils.GLOBAL_RANK)
+        self.context = context
+        global_rank = context.distributed.global_rank
+        if global_rank in gpu_ids:
+            self.rank = gpu_ids.index(global_rank)
         else:
             self.rank = -1
 
@@ -716,7 +734,7 @@ class DivisionStrategyFinal:
     def get_local2j_ids(self, means2D, radii, raster_settings, cuda_args):
         dist_global_strategy_tensor = (
             torch.tensor(self.division_pos, dtype=torch.int, device=means2D.device)
-            * utils.TILE_X
+            * self.context.image_layout.tile_x
         )
         # 对应的image 分块区域
         args = (
@@ -742,32 +760,35 @@ class DivisionStrategyFinal:
 
 
     def get_compute_locally(self):
-        if utils.GLOBAL_RANK not in self.gpu_ids:
+        layout = self.context.image_layout
+        global_rank = self.context.distributed.global_rank
+        if global_rank not in self.gpu_ids:
             return None
-        rank = self.gpu_ids.index(utils.GLOBAL_RANK)
+        rank = self.gpu_ids.index(global_rank)
 
         tile_ids_l, tile_ids_r = (
-            self.division_pos[rank] * utils.TILE_X,
-            self.division_pos[rank + 1] * utils.TILE_X,
+            self.division_pos[rank] * layout.tile_x,
+            self.division_pos[rank + 1] * layout.tile_x,
         )
         compute_locally = torch.zeros(
-            utils.TILE_Y * utils.TILE_X, dtype=torch.bool, device="cuda"
+            layout.tile_y * layout.tile_x, dtype=torch.bool, device="cuda"
         )
         compute_locally[tile_ids_l:tile_ids_r] = True
-        compute_locally = compute_locally.view(utils.TILE_Y, utils.TILE_X)
+        compute_locally = compute_locally.view(layout.tile_y, layout.tile_x)
         return compute_locally
 
     def get_compute_locally_all(self):
-        if utils.GLOBAL_RANK not in self.gpu_ids:
+        layout = self.context.image_layout
+        global_rank = self.context.distributed.global_rank
+        if global_rank not in self.gpu_ids:
             return None
-        rank = self.gpu_ids.index(utils.GLOBAL_RANK)
+        rank = self.gpu_ids.index(global_rank)
 
-        # tile_ids_l, tile_ids_r = self.division_pos[rank]*utils.TILE_X, self.division_pos[rank+1]*utils.TILE_X
         compute_locally = torch.zeros(
-            utils.TILE_Y * utils.TILE_X, dtype=torch.bool, device="cuda"
+            layout.tile_y * layout.tile_x, dtype=torch.bool, device="cuda"
         )
         compute_locally[:] = True
-        compute_locally = compute_locally.view(utils.TILE_Y, utils.TILE_X)
+        compute_locally = compute_locally.view(layout.tile_y, layout.tile_x)
         return compute_locally
 
     def get_extended_compute_locally(self):
@@ -775,13 +796,15 @@ class DivisionStrategyFinal:
 
 
 class DivisionStrategyHistoryFinal:
-    def __init__(self, dataset, world_size, rank):
+    def __init__(self, dataset, world_size, rank, context):
         self.world_size = world_size
         self.rank = rank
+        self.context = context
         self.accum_heuristic = {}
         for camera in dataset.cameras:
             self.accum_heuristic[camera.uid] = torch.ones(
-                (utils.TILE_Y,), dtype=torch.float32, device="cuda", requires_grad=False
+                (context.image_layout.tile_y,), dtype=torch.float32,
+                device="cuda", requires_grad=False
             )
 
         self.history = []
@@ -809,7 +832,7 @@ class DivisionStrategyHistoryFinal:
             )
         self.history.append(
             {
-                "iteration": utils.get_cur_iter(),
+                "iteration": self.context.iteration,
                 "all_gpu_running_time": all_gpu_running_time,
                 "all_camera_running_time": all_camera_running_time,
                 "batched_camera_info": batched_camera_info,
@@ -820,16 +843,17 @@ class DivisionStrategyHistoryFinal:
         return self.history
 
 
-def start_strategy_final(batched_cameras, strategy_history):
-    args = utils.get_args()
+def start_strategy_final(batched_cameras, strategy_history, context):
+    args = context.args
+    group = context.distributed.default_group
 
-    n_tiles_per_image = utils.TILE_Y
+    n_tiles_per_image = context.image_layout.tile_y
     total_tiles = n_tiles_per_image * len(batched_cameras)
 
     if args.local_sampling:
         batched_strategies = []
-        gpuid2tasks = [[] for _ in range(utils.DEFAULT_GROUP.size())]
-        bsz_per_gpu = args.bsz // utils.WORLD_SIZE
+        gpuid2tasks = [[] for _ in range(group.size())]
+        bsz_per_gpu = args.bsz // context.distributed.world_size
         for idx, camera in enumerate(batched_cameras):
             gpu_id = idx // bsz_per_gpu
             gpu_for_this_camera = [gpu_id]
@@ -844,6 +868,7 @@ def start_strategy_final(batched_cameras, strategy_history):
                 gpu_for_this_camera,
                 division_pos_for_this_viewpoint,
                 gpu_for_this_camera_tilelr,
+                context,
             )
             batched_strategies.append(strategy)
     else:
@@ -855,7 +880,7 @@ def start_strategy_final(batched_cameras, strategy_history):
         )  # batch_size * tile_y
 
         division_pos = division_pos_heuristic(
-            catted_accum_heuristic, total_tiles, utils.DEFAULT_GROUP.size(), right=True
+            catted_accum_heuristic, total_tiles, group.size(), right=True
         )
         # slightly adjust the division_pos to avoid redundant kernel launch overheads.
         for i in range(1, len(division_pos) - 1):
@@ -878,14 +903,14 @@ def start_strategy_final(batched_cameras, strategy_history):
 
         batched_strategies = []
         gpuid2tasks = [
-            [] for _ in range(utils.DEFAULT_GROUP.size())
+            [] for _ in range(group.size())
         ]  # map from gpuid to a list of tasks (camera_id, tile_l, tile_r) it should do.
         for idx, camera in enumerate(batched_cameras):
             offset = idx * n_tiles_per_image
 
             gpu_for_this_camera = []
             gpu_for_this_camera_tilelr = []
-            for gpu_id in range(utils.DEFAULT_GROUP.size()):
+            for gpu_id in range(group.size()):
                 gpu_tile_l, gpu_tile_r = division_pos[gpu_id], division_pos[gpu_id + 1]
                 if gpu_tile_r <= offset or offset + n_tiles_per_image <= gpu_tile_l:
                     continue
@@ -907,18 +932,20 @@ def start_strategy_final(batched_cameras, strategy_history):
                 gpu_for_this_camera,
                 division_pos_for_this_viewpoint,
                 gpu_for_this_camera_tilelr,
+                context,
             )
             batched_strategies.append(strategy)
     return batched_strategies, gpuid2tasks
 
 
 def finish_strategy_final(
-    batched_cameras, strategy_history, batched_strategies, batched_statistic_collector
+    batched_cameras, strategy_history, batched_strategies,
+    batched_statistic_collector, context
 ):
     batched_running_time = []
     missing_render_timing = False
     for idx, strategy in enumerate(batched_strategies):
-        if utils.GLOBAL_RANK not in strategy.gpu_ids:
+        if context.distributed.global_rank not in strategy.gpu_ids:
             batched_running_time.append(-1.0)
             continue
 
@@ -933,32 +960,34 @@ def finish_strategy_final(
         )
 
     gpu_camera_running_time = utils.our_allgather_among_cpu_processes_float_list(
-        batched_running_time, utils.DEFAULT_GROUP
+        batched_running_time, context.distributed.default_group
     )
     strategy_history.store_stats(
         batched_cameras, gpu_camera_running_time, batched_strategies
     )
 
-    args = utils.get_args()
+    args = context.args
+    group = context.distributed.default_group
+    layout = context.image_layout
 
     if (
         missing_render_timing
         or
-        (utils.get_cur_iter() <= args.adjust_strategy_warmp_iterations)
-        or (utils.DEFAULT_GROUP.size() == 1)
+        (context.iteration <= args.adjust_strategy_warmp_iterations)
+        or (group.size() == 1)
         or (args.no_heuristics_update)
         or (
-            args.bsz >= utils.DEFAULT_GROUP.size()
-            and (utils.get_img_height() <= 1080 or utils.get_img_width() <= 1920)
+            args.bsz >= group.size()
+            and (layout.height <= 1080 or layout.width <= 1920)
         )
-        or (utils.get_img_height() <= 600 or utils.get_img_width() <= 1000)
+        or (layout.height <= 600 or layout.width <= 1000)
     ):
         return
 
     for camera_id, (camera, strategy) in enumerate(
         zip(batched_cameras, batched_strategies)
     ):
-        new_heuristic = torch.zeros((utils.TILE_Y,), dtype=torch.float32, device="cuda")
+        new_heuristic = torch.zeros((layout.tile_y,), dtype=torch.float32, device="cuda")
         for local_id, gpu_id in enumerate(strategy.gpu_ids):
             tile_ids_l, tile_ids_r = (
                 strategy.division_pos[local_id],
@@ -974,3 +1003,10 @@ def finish_strategy_final(
                 strategy_history.accum_heuristic[camera.uid] * args.heuristic_decay
                 + new_heuristic * (1 - args.heuristic_decay)
             )
+
+
+WORKLOAD_STRATEGIES.register("final", DivisionStrategyFinal)
+
+WORKLOAD_SCHEDULERS = AlgorithmRegistry("workload scheduler")
+WORKLOAD_SCHEDULERS.register("adaptive_history", DivisionStrategyHistory)
+WORKLOAD_SCHEDULERS.register("final", DivisionStrategyHistoryFinal)

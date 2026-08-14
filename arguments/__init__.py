@@ -12,7 +12,7 @@
 from argparse import ArgumentParser, Namespace
 import sys
 import os
-import utils.general_utils as utils
+from utils.config_io import load_config
 
 class GroupParams:
     pass
@@ -260,28 +260,28 @@ class DebugParams(ParamGroup):
 
 def get_combined_args(parser: ArgumentParser, auto_find_cfg_args_path=False):
     cmdlne_string = sys.argv[1:]
-    cfgfile_string = "Namespace()"
     args_cmdline = parser.parse_args(cmdlne_string)
 
     try:
         if auto_find_cfg_args_path:
             if hasattr(args_cmdline, "load_ply_path"):
-                path = args_cmdline.load_ply_path
-                while not os.path.exists(
-                    os.path.join(path, "cfg_args")
-                ) and os.path.exists(path):
-                    path = os.path.join(path, "..")
-                cfgfilepath = os.path.join(path, "cfg_args")
+                path = os.path.abspath(args_cmdline.load_ply_path)
+                if os.path.isfile(path) or path.endswith(".ply"):
+                    path = os.path.dirname(path)
+                while not (
+                    os.path.isfile(os.path.join(path, "cfg_args"))
+                ):
+                    parent = os.path.dirname(path)
+                    if parent == path:
+                        break
+                    path = parent
         else:
-            cfgfilepath = os.path.join(args_cmdline.model_path, "cfg_args")
-        print("Looking for config file in", cfgfilepath)
-        with open(cfgfilepath) as cfg_file:
-            print("Config file found: {}".format(cfgfilepath))
-            cfgfile_string = cfg_file.read()
-    except TypeError:
+            path = args_cmdline.model_path
+        print("Looking for config file in", path)
+        args_cfgfile = load_config(path)
+    except (TypeError, ValueError):
         print("Config file not found at")
-        pass
-    args_cfgfile = eval(cfgfile_string)
+        args_cfgfile = Namespace()
 
     merged_dict = vars(args_cfgfile).copy()
     for k, v in vars(args_cmdline).items():
@@ -290,7 +290,7 @@ def get_combined_args(parser: ArgumentParser, auto_find_cfg_args_path=False):
     return Namespace(**merged_dict)
 
 
-def print_all_args(args, log_file):
+def print_all_args(args, log_file, context):
     # print all arguments in a readable format, each argument in a line.
     log_file.write("arguments:\n")
     log_file.write("-" * 30 + "\n")
@@ -299,9 +299,9 @@ def print_all_args(args, log_file):
     log_file.write("-" * 30 + "\n\n")
     log_file.write(
         "world_size: "
-        + str(utils.WORLD_SIZE)
+        + str(context.distributed.world_size)
         + " rank: "
-        + str(utils.GLOBAL_RANK)
+        + str(context.distributed.global_rank)
         + "; bsz: "
         + str(args.bsz)
         + "\n"
@@ -319,7 +319,7 @@ def find_latest_checkpoint(log_folder):
     return ""
 
 
-def init_args(args):
+def init_args(args, context):
 
     if args.opacity_reset_until_iter == -1:
         args.opacity_reset_until_iter = args.densify_until_iter + args.bsz
@@ -330,7 +330,7 @@ def init_args(args):
     if args.auto_start_checkpoint:
         args.start_checkpoint = find_latest_checkpoint(args.log_folder)
 
-    if utils.DEFAULT_GROUP.size() == 1:
+    if context.distributed.default_group.size() == 1:
         args.gaussians_distribution = False
         args.image_distribution = False
         args.image_distribution_mode = ""
@@ -355,5 +355,4 @@ def init_args(args):
         args.save_iterations.append(args.iterations)
     args.checkpoint_iterations.sort()
 
-    # Set up global args
-    utils.set_args(args)
+    context.args = args

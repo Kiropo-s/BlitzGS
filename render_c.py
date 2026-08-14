@@ -28,11 +28,11 @@ from arguments import (
     PipelineParams,
     get_combined_args,
 )
-from gaussian_renderer import GaussianModel, render_imp
-from scene import Scene
+from gaussian_renderer.pipeline import render_imp
+from scene.gaussian_model import GaussianModel
+from scene.manager import Scene
 from utils.system_utils import searchForMaxIteration
-from utils.general_utils import init_distributed, safe_state, set_args
-import utils.general_utils as utils
+from utils.general_utils import init_distributed, safe_state
 
 
 def _build_candidate_indices(num_cameras, args):
@@ -72,15 +72,17 @@ def _get_gt_image_tensor(view, device):
     return gt.to(device)
 
 
-def render_set(model_path, name, iteration, views, gaussians, pipeline, background, args):
+def render_set(model_path, name, iteration, views, gaussians, pipeline,
+               background, args, context):
     render_path = os.path.join(model_path, name, f"ours_{iteration}", "renders")
     gts_path = os.path.join(model_path, name, f"ours_{iteration}", "gt")
 
     makedirs(render_path, exist_ok=True)
     makedirs(gts_path, exist_ok=True)
 
-    world_size = utils.DEFAULT_GROUP.size()
-    rank = utils.DEFAULT_GROUP.rank()
+    group = context.distributed.default_group
+    world_size = group.size()
+    rank = group.rank()
 
     candidate_indices = _build_candidate_indices(len(views), args)
     local_indices = candidate_indices[rank::world_size]
@@ -92,7 +94,7 @@ def render_set(model_path, name, iteration, views, gaussians, pipeline, backgrou
     total_steps = (len(local_indices) + args.bsz - 1) // args.bsz
     if world_size > 1:
         total_steps_tensor = torch.tensor([total_steps], device="cuda", dtype=torch.int64)
-        dist.all_reduce(total_steps_tensor, op=dist.ReduceOp.MAX, group=utils.DEFAULT_GROUP)
+        dist.all_reduce(total_steps_tensor, op=dist.ReduceOp.MAX, group=group)
         total_steps = int(total_steps_tensor.item())
 
     for step in range(total_steps):
@@ -112,7 +114,7 @@ def render_set(model_path, name, iteration, views, gaussians, pipeline, backgrou
 
         if world_size > 1:
             local_done = torch.tensor([len(batch_indices)], device="cuda", dtype=torch.int64)
-            dist.all_reduce(local_done, op=dist.ReduceOp.SUM, group=utils.DEFAULT_GROUP)
+            dist.all_reduce(local_done, op=dist.ReduceOp.SUM, group=group)
             if progress is not None:
                 progress.update(int(local_done.item()))
         elif progress is not None:
@@ -129,6 +131,7 @@ def render_sets(
     skip_train: bool,
     skip_test: bool,
     args,
+    context,
 ):
     with torch.no_grad():
         if not hasattr(pipeline, "convert_SHs_python"):
@@ -138,7 +141,7 @@ def render_sets(
         if not hasattr(pipeline, "debug"):
             pipeline.debug = False
 
-        gaussians = GaussianModel(dataset.sh_degree)
+        gaussians = GaussianModel(dataset.sh_degree, context)
         if iteration == -1:
             resolved_iteration = searchForMaxIteration(
                 os.path.join(dataset.model_path, "point_cloud")
@@ -152,9 +155,12 @@ def render_sets(
             f"iteration_{resolved_iteration}",
             "point_cloud.ply",
         )
+        args.load_ply_path = dataset.load_ply_path
 
         # GaussianModel expects an explicit .ply path here.
-        scene = Scene(dataset, gaussians, load_iteration=None, shuffle=False)
+        scene = Scene(
+            args, gaussians, context, load_iteration=None, shuffle=False
+        )
 
         bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
         background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
@@ -169,6 +175,7 @@ def render_sets(
                 pipeline,
                 background,
                 args,
+                context,
             )
 
         if not skip_test:
@@ -181,6 +188,7 @@ def render_sets(
                 pipeline,
                 background,
                 args,
+                context,
             )
 
 
@@ -206,19 +214,20 @@ if __name__ == "__main__":
     # train-time distributed dataset assumptions.
     args.distributed_dataset_storage = False
     args.local_sampling = False
-    init_distributed(args)
-    set_args(args)
+    context = init_distributed(args)
 
     if torch.cuda.is_available():
-        torch.cuda.set_device(utils.LOCAL_RANK)
+        context.device = torch.device("cuda", context.distributed.local_rank)
+        torch.cuda.set_device(context.device)
 
-    if utils.DEFAULT_GROUP.size() > 1:
-        torch.distributed.barrier(group=utils.DEFAULT_GROUP)
+    group = context.distributed.default_group
+    if group.size() > 1:
+        torch.distributed.barrier(group=group)
 
-    if utils.GLOBAL_RANK == 0:
+    if context.distributed.global_rank == 0:
         print("Rendering " + args.model_path)
 
-    safe_state(args.quiet)
+    safe_state(args.quiet, context)
 
     render_sets(
         model.extract(args),
@@ -227,6 +236,7 @@ if __name__ == "__main__":
         args.skip_train,
         args.skip_test,
         args,
+        context,
     )
 
     # Finish NCCL collectively instead of leaving process-group teardown to
@@ -235,5 +245,5 @@ if __name__ == "__main__":
     if torch.cuda.is_available():
         torch.cuda.synchronize()
     if torch.distributed.is_initialized():
-        torch.distributed.barrier(group=utils.DEFAULT_GROUP)
+        torch.distributed.barrier(group=group)
         torch.distributed.destroy_process_group()

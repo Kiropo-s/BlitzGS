@@ -25,22 +25,6 @@ try:
 except:
     pass
 
-def init_cdf_mask(importance, thres=1.0):
-    importance = importance.flatten()   
-    if thres!=1.0:
-        percent_sum = thres
-        vals,idx = torch.sort(importance+(1e-6))
-        cumsum_val = torch.cumsum(vals, dim=0)
-        split_index = ((cumsum_val/vals.sum()) > (1-percent_sum)).nonzero().min()
-        split_val_nonprune = vals[split_index]
-
-        non_prune_mask = importance>split_val_nonprune 
-    else: 
-        non_prune_mask = torch.ones_like(importance).bool()
-        
-    return non_prune_mask
-
-
 class GaussianModel:
 
     def setup_functions(self):
@@ -57,7 +41,8 @@ class GaussianModel:
         self.inverse_opacity_activation = inverse_sigmoid
         self.rotation_activation = torch.nn.functional.normalize
 
-    def __init__(self, sh_degree : int):
+    def __init__(self, sh_degree : int, context):
+        self.context = context
         self.active_sh_degree = 0
         self.max_sh_degree = sh_degree
         self._xyz = torch.empty(0)
@@ -177,7 +162,7 @@ class GaussianModel:
         Otherwise the standard flat PCD init is used.
         """
         self.spatial_lr_scale = spatial_lr_scale
-        args = utils.get_args()
+        args = self.context.args
         use_lod = getattr(args, 'use_octree_lod', False) and cameras is not None
 
         if isinstance(pcd, torch.Tensor):
@@ -207,8 +192,9 @@ class GaussianModel:
         opacities = inverse_sigmoid(0.1 * torch.ones((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda"))
 
         if args.gaussians_distribution:
-            shard_world_size = utils.DEFAULT_GROUP.size()
-            shard_rank = utils.DEFAULT_GROUP.rank()
+            group = self.context.distributed.default_group
+            shard_world_size = group.size()
+            shard_rank = group.rank()
             the_idx = shard_rank
             random_idx = torch.arange(fused_point_cloud.shape[0], device="cuda")
             mask = random_idx % shard_world_size == the_idx
@@ -253,7 +239,7 @@ class GaussianModel:
             q_hi = torch.quantile(pcd_points, 0.99, dim=0)
             bbox_min = q_lo.clone()
             bbox_max = q_hi.clone()
-            if args.gaussians_distribution and utils.DEFAULT_GROUP.size() > 1:
+            if args.gaussians_distribution and self.context.distributed.default_group.size() > 1:
                 dist.all_reduce(bbox_min, op=dist.ReduceOp.MIN)
                 dist.all_reduce(bbox_max, op=dist.ReduceOp.MAX)
 
@@ -330,8 +316,8 @@ class GaussianModel:
         return l
 
     def save_ply(self, path):
-        args = utils.get_args()
-        group = utils.DEFAULT_GROUP
+        args = self.context.args
+        group = self.context.distributed.default_group
         if args.gaussians_distribution and not getattr(args, 'distributed_save', False):
             def gather_uneven_tensors(tensor):
                 tensor_sizes = torch.zeros((group.size()), dtype=torch.int, device="cuda")
@@ -373,7 +359,7 @@ class GaussianModel:
             if group.rank() != 0:
                 return
         else:
-            if not getattr(args, 'gaussians_distribution', False) and utils.DEFAULT_GROUP is not None and utils.DEFAULT_GROUP.size() > 1 and utils.DEFAULT_GROUP.rank() != 0:
+            if not getattr(args, 'gaussians_distribution', False) and group.size() > 1 and group.rank() != 0:
                 return
             xyz = self._xyz.detach().cpu().numpy()
             normals = np.zeros_like(xyz)
@@ -441,7 +427,7 @@ class GaussianModel:
         self._rotation = nn.Parameter(torch.tensor(rots, dtype=torch.float, device="cuda").requires_grad_(True))
         self.active_sh_degree = self.max_sh_degree
 
-        args = utils.get_args()
+        args = self.context.args
         if getattr(args, 'use_octree_lod', False):
             from scene.octree_lod import OctreeLOD
             if 'lod_level' in [p.name for p in plydata.elements[0].properties]:
@@ -646,93 +632,6 @@ class GaussianModel:
         self.xyz_gradient_accum[update_filter] += (torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True) * factor[update_filter])
         self.denom[update_filter] += 1
 
-    def culling_with_interesction_preserving(self, scene, render_simp, iteration, args, pipe, background):
-        imp_score = torch.zeros(self._xyz.shape[0]).cuda()
-        accum_area_max = torch.zeros(self._xyz.shape[0]).cuda()
-        views = scene.getTrainCameras().copy()
-
-        self._alloc_culling(self._xyz.shape[0], len(views))
-        count_rad = torch.zeros((self._xyz.shape[0], 1)).cuda()
-        count_vis = torch.zeros((self._xyz.shape[0], 1)).cuda()
-
-        for view in views:
-            render_pkg = render_simp(view, self, pipe, background, culling=self._get_culling_view(view.uid))
-            accum_weights = render_pkg["accum_weights"]
-            area_proj = render_pkg["area_proj"]
-            area_max = render_pkg["area_max"]
-
-            accum_area_max = accum_area_max + area_max
-            if getattr(args, 'imp_metric', 'outdoor') == 'outdoor':
-                mask_t = area_max != 0
-                temp = imp_score + accum_weights / area_proj
-                imp_score[mask_t] = temp[mask_t]
-            else:
-                imp_score = imp_score + accum_weights
-
-            non_prune_mask = init_cdf_mask(importance=accum_weights, thres=0.99)
-            self._set_culling_view(view.uid, non_prune_mask == False)
-            count_rad[render_pkg["radii"] > 0] += 1
-            count_vis[non_prune_mask] += 1
-
-        imp_score[accum_area_max == 0] = 0
-        non_prune_mask = init_cdf_mask(importance=imp_score, thres=0.99)
-        self.factor_culling = count_vis / (count_rad + 1e-1)
-
-        prune_mask = non_prune_mask == False
-        if getattr(args, 'count_vis_prune', False):
-            prune_mask = torch.logical_or(prune_mask, (count_vis <= 1)[:, 0])
-        if not getattr(args, 'disable_simp2_prune', False):
-            self.prune_points(prune_mask)
-
-    def culling_with_interesction_sampling(self, scene, render_simp, iteration, args, pipe, background):
-        imp_score = torch.zeros(self._xyz.shape[0]).cuda()
-        accum_area_max = torch.zeros(self._xyz.shape[0]).cuda()
-        views = scene.getTrainCameras().copy()
-
-        self._alloc_culling(self._xyz.shape[0], len(views))
-        count_rad = torch.zeros((self._xyz.shape[0], 1)).cuda()
-        count_vis = torch.zeros((self._xyz.shape[0], 1)).cuda()
-
-        for view in views:
-            render_pkg = render_simp(view, self, pipe, background, culling=self._get_culling_view(view.uid))
-            accum_weights = render_pkg["accum_weights"]
-            area_proj = render_pkg["area_proj"]
-            area_max = render_pkg["area_max"]
-
-            accum_area_max = accum_area_max + area_max
-            if getattr(args, 'imp_metric', 'outdoor') == 'outdoor':
-                mask_t = area_max != 0
-                temp = imp_score + accum_weights / area_proj
-                imp_score[mask_t] = temp[mask_t]
-            else:
-                imp_score = imp_score + accum_weights
-
-            non_prune_mask = init_cdf_mask(importance=accum_weights, thres=0.99)
-            self._set_culling_view(view.uid, non_prune_mask == False)
-            count_rad[render_pkg["radii"] > 0] += 1
-            count_vis[non_prune_mask] += 1
-
-        imp_score[accum_area_max == 0] = 0
-        prob = imp_score / imp_score.sum()
-        prob = prob.cpu().numpy()
-
-        sampling_factor = getattr(args, 'sampling_factor', 0.8)
-        N_xyz = self._xyz.shape[0]
-        num_nonzero = int((prob != 0).sum())
-        num_sampled = min(int(N_xyz * sampling_factor), num_nonzero)
-        indices = np.random.choice(N_xyz, size=num_sampled, p=prob, replace=False)
-
-        non_prune_mask = np.zeros(N_xyz, dtype=bool)
-        non_prune_mask[indices] = True
-
-        self.factor_culling = count_vis / (count_rad + 1e-1)
-
-        prune_mask = torch.tensor(non_prune_mask == False, device='cuda')
-        if getattr(args, 'count_vis_prune', False):
-            prune_mask = torch.logical_or(prune_mask, (count_vis <= 1)[:, 0])
-        if not getattr(args, 'disable_simp1_prune', False):
-            self.prune_points(prune_mask)
-
     def clone(self, selected_pts_mask):
         new_xyz = self._xyz[selected_pts_mask]
         new_features_dc = self._features_dc[selected_pts_mask]
@@ -786,23 +685,24 @@ class GaussianModel:
         return stats, exp_avg_dict, exp_avg_sq_dict
 
     def sync_gradients_for_replicated_3dgs_storage(self, batched_screenspace_pkg):
-        args = utils.get_args()
-        if "visible_count" in args.grad_normalization_mode:
-            batched_locally_preprocessed_visibility_filter_int = [x.int() for x in batched_screenspace_pkg["batched_locally_preprocessed_visibility_filter"]]
-            sum_batched_locally_preprocessed_visibility_filter_int = torch.sum(torch.stack(batched_locally_preprocessed_visibility_filter_int), dim=0)
-            batched_screenspace_pkg["sum_batched_locally_preprocessed_visibility_filter_int"] = sum_batched_locally_preprocessed_visibility_filter_int
+        from scene.distribution import GRADIENT_SYNC_ALGORITHMS
 
-        if args.sync_grad_mode == "dense": sync_func = sync_gradients_densely
-        elif args.sync_grad_mode == "sparse": sync_func = sync_gradients_sparsely
-        elif args.sync_grad_mode == "fused_dense": sync_func = sync_gradients_fused_densely
-        elif args.sync_grad_mode == "fused_sparse": sync_func = sync_gradients_fused_sparsely
+        args = self.context.args
+        if "visible_count" in args.grad_normalization_mode:
+            batched_locally_preprocessed_visibility_filter_int = [x.int() for x in batched_screenspace_pkg.locally_preprocessed_visibility]
+            sum_batched_locally_preprocessed_visibility_filter_int = torch.sum(torch.stack(batched_locally_preprocessed_visibility_filter_int), dim=0)
+            batched_screenspace_pkg.summed_visibility = sum_batched_locally_preprocessed_visibility_filter_int
+
+        sync_func = GRADIENT_SYNC_ALGORITHMS.get(args.sync_grad_mode)
         
-        if not args.gaussians_distribution and utils.DEFAULT_GROUP.size() > 1:
-            sync_func(self, utils.DEFAULT_GROUP)
+        group = self.context.distributed.default_group
+        if not args.gaussians_distribution and group.size() > 1:
+            sync_func(self, group)
 
     def group_for_redistribution(self):
-        args = utils.get_args()
-        if args.gaussians_distribution: return utils.DEFAULT_GROUP
+        args = self.context.args
+        if args.gaussians_distribution:
+            return self.context.distributed.default_group
         else: return utils.SingleGPUGroup()
 
     def all2all_gaussian_state(self, state, destination, i2j_send_size):
@@ -840,9 +740,9 @@ class GaussianModel:
         return torch.arange(self.get_xyz.shape[0], device="cuda") % world_size
 
     def need_redistribute_gaussians(self, group):
-        args = utils.get_args()
+        args = self.context.args
         if group.size() == 1: return False
-        if utils.get_denfify_iter() == args.redistribute_anchors_frequency: return True
+        if self.context.densify_iteration == args.redistribute_anchors_frequency: return True
         
         local_n_gaussians = self.get_xyz.shape[0]
         all_local_n_gaussians =[None for _ in range(group.size())]
@@ -852,8 +752,11 @@ class GaussianModel:
         return False
 
     def redistribute_gaussians(self):
-        args = utils.get_args()
-        if args.redistribute_anchor_mode == "no_redistribute": return
+        args = self.context.args
+        from scene.distribution import REDISTRIBUTION_ALGORITHMS
+        return REDISTRIBUTION_ALGORITHMS.get(args.redistribute_anchor_mode)(self)
+
+    def _redistribute_randomly(self):
 
         comm_group_for_redistribution = self.group_for_redistribution()
         if not self.need_redistribute_gaussians(comm_group_for_redistribution): return
@@ -901,7 +804,7 @@ class GaussianModel:
         if self.octree is None or self._lod_level.numel() == 0:
             return None
 
-        args = utils.get_args()
+        args = self.context.args
         n_total = self._xyz.shape[0]
 
         with torch.no_grad():
@@ -927,76 +830,3 @@ class GaussianModel:
         self._lod_last_active_level = self.octree.get_active_level(iteration)
 
         return indices
-
-
-def get_sparse_ids(tensors):
-    sparse_ids = None
-    with torch.no_grad():
-        for tensor in tensors:
-            nonzero_indices = torch.nonzero(tensor)
-            row_indices = nonzero_indices[:, 0]
-            if sparse_ids is None:
-                sparse_ids = row_indices
-            else:
-                sparse_ids = torch.cat((sparse_ids, row_indices))
-        sparse_ids = torch.unique(sparse_ids, sorted=True)
-        return sparse_ids
-
-def sync_gradients_sparsely(gaussians, group):
-    with torch.no_grad():
-        sparse_ids = get_sparse_ids([gaussians._xyz.grad.data])
-        sparse_ids_mask = torch.zeros((gaussians._xyz.shape[0]), dtype=torch.bool, device="cuda")
-        sparse_ids_mask[sparse_ids] = True
-        torch.distributed.all_reduce(sparse_ids_mask, op=dist.ReduceOp.SUM, group=group)
-
-        def sync_grads(data):
-            sparse_grads = data.grad.data[sparse_ids_mask].contiguous()
-            torch.distributed.all_reduce(sparse_grads, op=dist.ReduceOp.SUM, group=group)
-            data.grad.data[sparse_ids_mask] = sparse_grads
-
-        sync_grads(gaussians._xyz)
-        sync_grads(gaussians._features_dc)
-        sync_grads(gaussians._features_rest)
-        sync_grads(gaussians._opacity)
-        sync_grads(gaussians._scaling)
-        sync_grads(gaussians._rotation)
-
-    log_file = utils.get_log_file()
-    if log_file:
-        non_zero_indices_cnt = sparse_ids_mask.sum().item()
-        total_indices_cnt = sparse_ids_mask.shape[0]
-        log_file.write(
-            "iterations:[{}, {}) non_zero_indices_cnt: {} total_indices_cnt: {} ratio: {}\n".format(
-                utils.get_cur_iter(), utils.get_cur_iter() + utils.get_args().bsz,
-                non_zero_indices_cnt, total_indices_cnt, non_zero_indices_cnt / total_indices_cnt,
-            )
-        )
-
-def sync_gradients_densely(gaussians, group):
-    with torch.no_grad():
-        def sync_grads(data):
-            torch.distributed.all_reduce(data.grad.data, op=dist.ReduceOp.SUM, group=group)
-        sync_grads(gaussians._xyz)
-        sync_grads(gaussians._features_dc)
-        sync_grads(gaussians._features_rest)
-        sync_grads(gaussians._opacity)
-        sync_grads(gaussians._scaling)
-        sync_grads(gaussians._rotation)
-
-def sync_gradients_fused_densely(gaussians, group):
-    with torch.no_grad():
-        all_params_grads =[
-            param.grad.data for param in[
-                gaussians._xyz, gaussians._features_dc, gaussians._features_rest,
-                gaussians._opacity, gaussians._scaling, gaussians._rotation,
-            ]
-        ]
-        all_params_grads_dim1 = [param_grad.shape[1] for param_grad in all_params_grads]
-        catted_params_grads = torch.cat(all_params_grads, dim=1).contiguous()
-        torch.distributed.all_reduce(catted_params_grads, op=dist.ReduceOp.SUM, group=group)
-        split_params_grads = torch.split(catted_params_grads, all_params_grads_dim1, dim=1)
-        for param_grad, split_param_grad in zip(all_params_grads, split_params_grads):
-            param_grad.copy_(split_param_grad)
-
-def sync_gradients_fused_sparsely(gaussians, group):
-    raise NotImplementedError("Fused sparse sync gradients is not implemented yet.")

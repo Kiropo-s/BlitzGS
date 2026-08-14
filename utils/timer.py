@@ -1,20 +1,20 @@
 import time
-import utils.general_utils as utils
 import torch
 
 
 class Timer:
-    def __init__(self, args, file=None):
+    def __init__(self, args, context, file=None):
         self.timers = {}
         self.args = args
+        self.context = context
         if args.enable_timer:
             # Enable time measure evaluated on python side.
             self.file = open(
                 args.log_folder
                 + "/python_time_ws="
-                + str(utils.WORLD_SIZE)
+                + str(context.distributed.world_size)
                 + "_rk="
-                + str(utils.GLOBAL_RANK)
+                + str(context.distributed.global_rank)
                 + ".log",
                 "w",
             )
@@ -22,7 +22,7 @@ class Timer:
             self.file = None
 
     def start(self, key):
-        if not utils.check_enable_python_timer():
+        if not self.context.python_timer_enabled():
             return
         """Start timer for the given key"""
         if key not in self.timers:
@@ -33,7 +33,7 @@ class Timer:
         self.timers[key]["start_time"] = time.time()
 
     def stop(self, key, print_elapsed=False):
-        if not utils.check_enable_python_timer():
+        if not self.context.python_timer_enabled():
             return
 
         """Stop the timer for the given key, and report the elapsed time"""
@@ -55,7 +55,7 @@ class Timer:
         self, iteration, mode="this_iteration"
     ):  # this_iteration, average, sum
         """Get the elapsed time for the given key without stopping the timer"""
-        if not utils.check_enable_python_timer():
+        if not self.context.python_timer_enabled():
             return
 
         for x in range(self.args.bsz):

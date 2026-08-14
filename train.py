@@ -14,7 +14,6 @@ import torch
 import sys
 import json
 from utils.general_utils import safe_state, init_distributed
-import utils.general_utils as utils
 from argparse import ArgumentParser
 from arguments import (
     AuxiliaryParams,
@@ -27,7 +26,7 @@ from arguments import (
     print_all_args,
     init_args,
 )
-import train_internal
+from training.engine import training
 import debugpy
 if __name__ == "__main__":
     # Set up command line argument parser
@@ -43,48 +42,52 @@ if __name__ == "__main__":
 
     rank = int(os.environ.get("LOCAL_RANK", 0))
 
-    init_distributed(args)
+    context = init_distributed(args)
 
     ## Prepare arguments.
     # Check arguments
-    init_args(args)
-
-    args = utils.get_args()
+    init_args(args, context)
 
     # create log folder
-    if utils.GLOBAL_RANK == 0:
+    if context.distributed.global_rank == 0:
         os.makedirs(args.log_folder, exist_ok=True)
         os.makedirs(args.model_path, exist_ok=True)
-    if utils.WORLD_SIZE > 1:
+    if context.distributed.world_size > 1:
         torch.distributed.barrier(
-            group=utils.DEFAULT_GROUP
+            group=context.distributed.default_group
         )  # log_folder is created before other ranks start writing log.
-    if utils.GLOBAL_RANK == 0:
+    if context.distributed.global_rank == 0:
         with open(args.log_folder + "/args.json", "w") as f:
             json.dump(vars(args), f)
 
     # Initialize system state (RNG)
-    safe_state(args.quiet)
+    context.device = torch.device("cuda", context.distributed.local_rank)
+    safe_state(args.quiet, context)
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
 
     # Initialize log file and print all args
     log_file = open(
         args.log_folder
         + "/python_ws="
-        + str(utils.WORLD_SIZE)
+        + str(context.distributed.world_size)
         + "_rk="
-        + str(utils.GLOBAL_RANK)
+        + str(context.distributed.global_rank)
         + ".log",
         "a" if args.auto_start_checkpoint else "w",
     )
-    utils.set_log_file(log_file)
-    print_all_args(args, log_file)
+    context.logger = log_file
+    print_all_args(args, log_file, context)
 
-    train_internal.training(
-        lp.extract(args), op.extract(args), pp.extract(args), args, log_file
+    training(
+        lp.extract(args),
+        op.extract(args),
+        pp.extract(args),
+        args,
+        log_file,
+        context=context,
     )
 
     # All done
-    if utils.WORLD_SIZE > 1:
-        torch.distributed.barrier(group=utils.DEFAULT_GROUP)
-    utils.print_rank_0("\nTraining complete.")
+    if context.distributed.world_size > 1:
+        torch.distributed.barrier(group=context.distributed.default_group)
+    context.print_rank_0("\nTraining complete.")

@@ -4,6 +4,49 @@ This log records local development decisions, implementation changes, and
 verification results that are not part of the upstream BlitzGS release notes.
 New entries should be added in reverse chronological order.
 
+## 2026-08-14: Algorithm-Preserving Architecture Refactor
+
+Separated training, camera sampling, renderer contracts, workload algorithms,
+culling, distribution, runtime state, and configuration I/O into uniquely owned
+modules. Historical algorithm iterations remain registered and executable.
+Obsolete Python import paths, tuple/dictionary adapters, and mirrored global
+runtime state were intentionally removed.
+
+The training loop now lives in `training/engine.py`. Renderer preprocessing and
+rendering return native fielded dataclasses. A single explicit `RuntimeContext`
+owns distributed groups, device, logger, timers, iteration, and image layout.
+Only `cfg_args` is written; its `Namespace(...)` representation is parsed with a
+restricted AST instead of `eval()`.
+
+Algorithm registries cover four workload strategies, two workload schedulers,
+four renderers, two culling variants, two importance metrics, four gradient-sync
+variants, and two redistribution variants. Fused dense and fused sparse gradient
+sync flatten feature gradients per Gaussian before communication and restore the
+original shapes, allowing the historical fused variants to run on the real 2D
+and 3D parameter layouts.
+
+Also repaired previously unusable execution branches:
+
+- single-GPU rendering preprocessing now bypasses distributed collectives;
+- local camera sampling initializes nearest-camera batches correctly;
+- training and evaluation no longer pass a Gaussian model as `tile_size`;
+- local evaluation no longer unpacks a camera list as a tuple.
+
+Verification completed:
+
+- 10 architecture contract tests and 7 canonical reader tests;
+- Python compilation and removal-of-compatibility import checks;
+- single-GPU training and two-GPU distributed training;
+- two-GPU local-sampling training and two-GPU checkpoint rendering;
+- both historical culling variants and all four gradient-sync variants;
+- 100-iteration two-GPU baseline comparison from the first refactor pass with all
+  50 logged loss batches identical, equal Gaussian counts and peak memory, and no
+  performance regression (`0.0316 s/it` versus `0.0339 s/it` baseline).
+
+CUDA rasterization is not bitwise deterministic. Repeated current-version runs
+showed checkpoint variation at least as large as the baseline-to-refactor
+variation, while logged losses remained identical.
+
 ## 2026-08-13: Organized 30k Flattening Results
 
 Collected the six completed Mill-19 Building runs under
