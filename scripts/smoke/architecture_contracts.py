@@ -23,6 +23,7 @@ from scene.culling import IMPORTANCE_METRICS
 from scene.distribution import GRADIENT_SYNC_ALGORITHMS, REDISTRIBUTION_ALGORITHMS
 from scene.sampling import SceneDataset
 from training.reporting import log_flattening_diagnostics
+from training.losses import SINGLE_VIEW_NORMAL_STRATEGIES
 from utils.config_io import load_config, parse_config, write_config
 from utils.registry import AlgorithmRegistry
 from utils.runtime_context import RuntimeContext
@@ -139,10 +140,24 @@ class ArchitectureContractTest(unittest.TestCase):
         self.assertEqual(model.split, "train")
         self.assertEqual(model.sh_degree, 3)
         self.assertEqual(optimization.iterations, 100_000)
-        self.assertEqual(optimization.scale_loss_weight, 100.0)
+        self.assertEqual(optimization.scale_loss_weight, 30.0)
+        self.assertEqual(optimization.scale_loss_from_iter, 7000)
+        self.assertEqual(optimization.single_view_weight, 0.0)
+        self.assertEqual(optimization.single_view_weight_from_iter, 7000)
+        self.assertEqual(
+            optimization.single_view_normal_strategy, "global_depth"
+        )
         self.assertTrue(optimization.use_octree_lod)
         self.assertEqual(distribution.bsz, 1)
         self.assertTrue(distribution.gaussians_distribution)
+
+    def test_single_view_normal_strategies_are_registered(self):
+        self.assertEqual(
+            set(SINGLE_VIEW_NORMAL_STRATEGIES.names()),
+            {"global_depth", "local_depth"},
+        )
+        with self.assertRaisesRegex(ValueError, "choose from: global_depth, local_depth"):
+            SINGLE_VIEW_NORMAL_STRATEGIES.get("missing")
 
     def test_flattening_log_format_is_stable(self):
         output = io.StringIO()

@@ -1,7 +1,7 @@
 # BlitzGS Training Dataset Contract
 
-Status: Implemented for RGB training  
-Schema version: 1  
+Status: Implemented for v1/v2 RGB and v2 geometry evaluation
+Schema versions: 1 (RGB compatibility), 2 (current)
 Scope: On-disk training and evaluation data consumed by the canonical reader.
 
 Authority note: the canonical disk schema and producer/consumer boundary are
@@ -19,8 +19,8 @@ This document records BlitzGS-facing context only. If rules differ, the
 
 This contract defines one canonical handoff layout for BlitzGS datasets. Raw
 datasets may use different layouts and file formats, but converters map them
-to this contract. BlitzGS reader support is implemented separately and does
-not constrain the producer contract to current legacy behavior.
+to this contract. BlitzGS reader support lives in separate consumer code and
+does not constrain the producer contract to legacy behavior.
 
 The contract is designed to:
 
@@ -541,10 +541,13 @@ Current status:
   Mill-19 scenes independently of BlitzGS implementation status;
 - `dataset.json`, `conversion_report.json`, and `frames.json` are consumed by
   the canonical scene-root reader;
+- formal geometry evaluation consumes contract-v2 `geometry_references` and
+  rejects v1 geometry inputs;
 - raw and generic COLMAP layouts are not supported as runtime inputs;
-- depth and normal decoding, normalization, and losses are not implemented;
-- MatrixCity GT depth is declared geometry-ready with a deterministic `0.01`
-  scale, while the combined prior set is partial;
+- geometry-reference depth decoding and normalization are implemented; generic
+  depth and normal training losses are not;
+- MatrixCity GT depth is declared geometry-ready with canonical scale `0.0001`
+  and maximum `6.5`, while the combined prior set is partial;
 - MatrixCity GT normals must not be used for an oriented normal loss while
   their coordinate space and orientation remain unknown.
 

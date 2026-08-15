@@ -15,3 +15,11 @@ def log_flattening_diagnostics(
         )
     )
 
+
+def log_single_view_normal_diagnostics(log_file, iteration, normal_losses, strategy):
+    mean_loss = normal_losses.mean().item() if normal_losses.numel() else 0.0
+    log_file.write(
+        "[PGSR-Normal iter={}] strategy={} mean_loss={:.8f}\n".format(
+            iteration, strategy, mean_loss
+        )
+    )

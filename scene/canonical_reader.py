@@ -24,6 +24,9 @@ class DatasetContractError(RuntimeError):
     pass
 
 
+SUPPORTED_SCHEMA_VERSIONS = (1, 2)
+
+
 def _read_json(path: Path) -> dict:
     try:
         with path.open("r", encoding="utf-8") as handle:
@@ -38,15 +41,15 @@ def _read_json(path: Path) -> dict:
 def _resolve_split(scene_root: Path, split: str) -> Path:
     manifest_path = scene_root / "dataset.json"
     manifest = _read_json(manifest_path)
-    if manifest.get("schema_version") != 1:
+    if manifest.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS:
         raise DatasetContractError(
             f"Unsupported dataset schema_version in '{manifest_path}': "
             f"{manifest.get('schema_version')!r}"
         )
     if manifest.get("camera_format") != "colmap":
-        raise DatasetContractError("Canonical schema v1 requires camera_format='colmap'")
+        raise DatasetContractError("Canonical schemas v1/v2 require camera_format='colmap'")
     if manifest.get("camera_convention") != "opencv":
-        raise DatasetContractError("Canonical schema v1 requires camera_convention='opencv'")
+        raise DatasetContractError("Canonical schemas v1/v2 require camera_convention='opencv'")
     splits = manifest.get("splits")
     if not isinstance(splits, dict) or split not in splits:
         declared = sorted(splits) if isinstance(splits, dict) else []
@@ -71,7 +74,7 @@ def _resolve_split(scene_root: Path, split: str) -> Path:
 def _require_rgb_ready(scene_root: Path) -> None:
     report_path = scene_root / "conversion_report.json"
     report = _read_json(report_path)
-    if report.get("schema_version") != 1:
+    if report.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS:
         raise DatasetContractError(
             f"Unsupported conversion report schema in '{report_path}'"
         )
@@ -128,7 +131,7 @@ def _read_frames(split_root: Path) -> list[dict]:
 
 def _read_cameras(split_root: Path, split: str, camera_info_type) -> list:
     frames_manifest = _read_json(split_root / "frames.json")
-    if frames_manifest.get("schema_version") != 1 or frames_manifest.get("split") != split:
+    if frames_manifest.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS or frames_manifest.get("split") != split:
         raise DatasetContractError(
             f"Invalid schema_version or split in '{split_root / 'frames.json'}'"
         )

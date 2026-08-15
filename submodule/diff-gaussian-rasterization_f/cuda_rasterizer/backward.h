@@ -37,10 +37,18 @@ namespace BACKWARD
 		const uint32_t* max_contrib,
 		const float* pixel_colors,
 		const float* dL_dpixels,
+		const float focal_x, const float focal_y,
+		const float* all_maps,
+		const float* all_map_pixels,
+		const float* dL_dout_all_map,
+		const float* dL_dout_plane_depth,
 		float3* dL_dmean2D,
+		float3* dL_dmean2D_abs,
 		float4* dL_dconic2D,
 		float* dL_dopacity,
-		float* dL_dcolors);
+		float* dL_dcolors,
+		float* dL_dall_map,
+		const bool render_geo);
 
 
 	void preprocess(

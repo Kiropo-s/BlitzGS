@@ -11,6 +11,7 @@
 
 import torch
 import math
+from types import SimpleNamespace
 from scene.gaussian_model import GaussianModel
 import utils.general_utils as utils
 from utils.sh_utils import eval_sh
@@ -23,6 +24,30 @@ from gaussian_renderer.contracts import (
     RenderResult,
 )
 from utils.registry import AlgorithmRegistry
+
+
+def _distributed_raster_settings(render_geo=False, **kwargs):
+    """Settings accepted by the fused preprocessor and split render backend."""
+    return SimpleNamespace(render_geo=render_geo, **kwargs)
+
+
+def _build_plane_attributes(camera, xyz, scales, rotations):
+    """Build PGSR's camera-space [normal, alpha, distance] attributes."""
+    rotation_matrices = quaternion_to_matrix(rotations)
+    smallest_axis = scales.argmin(dim=-1)
+    point_ids = torch.arange(xyz.shape[0], device=xyz.device)
+    normal_global = rotation_matrices[point_ids, :, smallest_axis]
+
+    gaussian_to_camera = camera.camera_center - xyz
+    faces_away = (normal_global * gaussian_to_camera).sum(dim=-1, keepdim=True) < 0
+    normal_global = torch.where(faces_away, -normal_global, normal_global)
+
+    view_rotation = camera.world_view_transform[:3, :3]
+    normal_local = normal_global @ view_rotation
+    points_local = xyz @ view_rotation + camera.world_view_transform[3, :3]
+    distance_local = (normal_local * points_local).sum(dim=-1, keepdim=True).abs()
+    alpha = torch.ones_like(distance_local)
+    return torch.cat((normal_local, alpha, distance_local), dim=-1).contiguous()
 
 
 def all_to_all_communication_final(
@@ -336,13 +361,14 @@ def distributed_preprocess3dgs_and_all2all_final(
 
         tanfovx = math.tan(viewpoint_camera.FoVx * 0.5)
         tanfovy = math.tan(viewpoint_camera.FoVy * 0.5)
-        raster_settings = GaussianRasterizationSettings(
+        raster_settings = _distributed_raster_settings(
             image_height=int(viewpoint_camera.image_height),
             image_width=int(viewpoint_camera.image_width),
             tanfovx=tanfovx, tanfovy=tanfovy, bg=bg_color,
             scale_modifier=scaling_modifier, viewmatrix=viewpoint_camera.world_view_transform,
             projmatrix=viewpoint_camera.full_proj_transform, sh_degree=pc.active_sh_degree,
-            campos=viewpoint_camera.camera_center, prefiltered=False, debug=pipe.debug,
+            campos=viewpoint_camera.camera_center, prefiltered=False,
+            render_geo=return_plane, debug=pipe.debug,
         )
 
         rasterizer = GaussianRasterizer(raster_settings=raster_settings)
@@ -470,6 +496,7 @@ def render(viewpoint_camera, pc : GaussianModel, pipe, bg_color : torch.Tensor, 
         sh_degree=pc.active_sh_degree,
         campos=viewpoint_camera.camera_center,
         prefiltered=False,
+        render_geo=False,
         debug=pipe.debug
     )
 
@@ -768,7 +795,9 @@ def render_final(batched_cameras, batched_screenspace_pkg, batched_strategies,
         if context.distributed.global_rank not in strategy.gpu_ids:
             batched_rendered_image.append(None)
             batched_compute_locally.append(None)
+            batched_out_all_map.append(None)
             batched_out_observe.append(None)
+            batched_out_plane_depth.append(None)
             return_dict = RenderCameraResult()
             batched_return_dict.append(return_dict)
             batched_return_dict_nearest.append(None)
@@ -818,14 +847,39 @@ def render_final(batched_cameras, batched_screenspace_pkg, batched_strategies,
             cuda_args["stats_collector"]["backward_render_time"] = 0.0
             cuda_args["stats_collector"]["forward_loss_time"] = 0.0
 
-            return_dict = RenderCameraResult()
-            out_all_map = None
+            height = int(batched_cameras[cam_id].image_height)
+            width = int(batched_cameras[cam_id].image_width)
+            zero = rendered_image * 0.0
+            out_all_map = zero.expand(5, height, width)
             out_observe = None
-            out_plane_depth = None
+            out_plane_depth = zero.expand(1, height, width)
+            return_dict = RenderCameraResult(
+                viewspace_points=means2D_redistributed,
+                visibility_filter=radii_redistributed > 0,
+                radii=radii_redistributed,
+                rendered_normal=out_all_map[:3],
+                plane_depth=out_plane_depth,
+                rendered_distance=out_all_map[4:5],
+                redistributed_scales=scales_redistributed,
+                rendered_alpha=out_all_map[3:4],
+            )
             nearest_render_pkg = None
         else:
             nearest_render_pkg = None
-            input_all_map = torch.zeros((means2D_redistributed.shape[0], 5)).cuda().float()
+            render_geo = bool(getattr(rasterizer.raster_settings, "render_geo", False))
+            if render_geo:
+                input_all_map = _build_plane_attributes(
+                    batched_cameras[cam_id],
+                    xyz_redistributed,
+                    scales_redistributed,
+                    rotations_redistributed,
+                )
+            else:
+                input_all_map = torch.zeros(
+                    (means2D_redistributed.shape[0], 5),
+                    dtype=means2D_redistributed.dtype,
+                    device=means2D_redistributed.device,
+                )
             # render
             if timers is not None:
                 timers.start("forward_render_gaussians")
@@ -851,9 +905,9 @@ def render_final(batched_cameras, batched_screenspace_pkg, batched_strategies,
                     cuda_args=cuda_args,
                 )
             )
-            rendered_normal = None
-            rendered_alpha = None
-            rendered_distance = None
+            rendered_normal = out_all_map[0:3] if render_geo else None
+            rendered_alpha = out_all_map[3:4] if render_geo else None
+            rendered_distance = out_all_map[4:5] if render_geo else None
             depth_normal = None
             return_dict = RenderCameraResult(
                 viewspace_points=means2D_redistributed,
@@ -862,7 +916,7 @@ def render_final(batched_cameras, batched_screenspace_pkg, batched_strategies,
                 radii=radii_redistributed,
                 observation=out_observe,
                 rendered_normal=rendered_normal,
-                plane_depth=None,
+                plane_depth=out_plane_depth if render_geo else None,
                 rendered_distance=rendered_distance,
                 depth_normal=depth_normal,
                 redistributed_scales=scales_redistributed,

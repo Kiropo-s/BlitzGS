@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "name": "matrixcity_scene_v1",
+  "dataset": "MatrixCity",
+  "scene": "small_city_aerial",
+  "threshold_unit": "scene_unit",
+  "thresholds": [0.1, 0.2, 0.5, 1.0],
+  "alignment": "none",
+  "tsdf_voxel_size": 0.05,
+  "sdf_trunc": 0.2,
+  "alpha_threshold": 0.5,
+  "mesh_clusters": 1000,
+  "max_points": 20480000,
+  "seed": 42,
+  "eval_voxel_size": 0.05,
+  "surface_samples_per_voxel": 4.0,
+  "render_resolution": 4
+}

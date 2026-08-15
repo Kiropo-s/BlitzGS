@@ -25,6 +25,8 @@ from utils.config_io import write_config
 
 def should_store_camera_image(uid, args, context):
     """Return whether the current rank owns the image data for a camera."""
+    if getattr(args, "skip_camera_images", False):
+        return False
     if not args.distributed_dataset_storage:
         return True
     if args.local_sampling:

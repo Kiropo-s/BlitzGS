@@ -491,8 +491,11 @@ std::tuple<int,int> CudaRasterizer::Rasterizer::forward(
 		imgState.bucket_offsets, sampleState.bucket_to_tile,
 		sampleState.T, sampleState.ar,
 		width, height,
+		0.0f, 0.0f,
+		0.0f, 0.0f,
 		geomState.means2D,
 		feature_ptr,
+		nullptr,
 		flag_max_count,		
 		accum_max_count,		
 		geomState.conic_opacity,
@@ -500,7 +503,10 @@ std::tuple<int,int> CudaRasterizer::Rasterizer::forward(
 		imgState.n_contrib,
 		imgState.max_contrib,
 		background,
-		out_color), debug)
+		out_color,
+		nullptr,
+		nullptr,
+		false), debug)
 
 	CHECK_CUDA(cudaMemcpy(imgState.pixel_colors, out_color, sizeof(float) * width * height * NUM_CHAFFELS, cudaMemcpyDeviceToDevice), debug);
 	return std::make_tuple(num_rendered, bucket_sum);
@@ -921,10 +927,18 @@ void CudaRasterizer::Rasterizer::backward(
 		imgState.max_contrib,
 		imgState.pixel_colors,
 		dL_dpix,
+		focal_x, focal_y,
+		nullptr,
+		nullptr,
+		nullptr,
+		nullptr,
 		(float3*)dL_dmean2D,
+		nullptr,
 		(float4*)dL_dconic,
 		dL_dopacity,
-		dL_dcolor), debug)
+		dL_dcolor,
+		nullptr,
+		false), debug)
 
 	const float* cov3D_ptr = (cov3D_precomp != nullptr) ? cov3D_precomp : geomState.cov3D;
 	
@@ -1158,16 +1172,9 @@ int CudaRasterizer::Rasterizer::renderForward(
 	const pybind11::dict &args)
 {
 	(void)args;
-	(void)focal_x;
-	(void)focal_y;
-	(void)cx;
-	(void)cy;
 	(void)viewmatrix;
 	(void)cam_pos;
-	(void)all_map;
-	(void)depths;
 	(void)compute_locally;
-	(void)render_geo;
 
 	size_t chunk_size = required<GeometryState>(P);
 	char* chunkptr = geometryBuffer(chunk_size);
@@ -1284,8 +1291,11 @@ int CudaRasterizer::Rasterizer::renderForward(
 		imgState.bucket_offsets, sampleState.bucket_to_tile,
 		sampleState.T, sampleState.ar,
 		width, height,
+		focal_x, focal_y,
+		cx, cy,
 		means2D,
 		rgb,
+		all_map,
 		false,
 		nullptr,
 		conic_opacity,
@@ -1293,13 +1303,18 @@ int CudaRasterizer::Rasterizer::renderForward(
 		imgState.n_contrib,
 		imgState.max_contrib,
 		background,
-		out_color), debug)
+		out_color,
+		out_all_map,
+		out_plane_depth,
+		render_geo), debug)
 
 	CHECK_CUDA(cudaMemcpy(imgState.pixel_colors, out_color, sizeof(float) * width * height * NUM_CHAFFELS, cudaMemcpyDeviceToDevice), debug);
 
 	CHECK_CUDA(cudaMemset(out_observe, 0, P * sizeof(int)), debug);
-	CHECK_CUDA(cudaMemset(out_all_map, 0, NUM_ALL_MAP * width * height * sizeof(float)), debug);
-	CHECK_CUDA(cudaMemset(out_plane_depth, 0, width * height * sizeof(float)), debug);
+	if (!render_geo) {
+		CHECK_CUDA(cudaMemset(out_all_map, 0, NUM_ALL_MAP * width * height * sizeof(float)), debug);
+		CHECK_CUDA(cudaMemset(out_plane_depth, 0, width * height * sizeof(float)), debug);
+	}
 	CHECK_CUDA(cudaMemset(n_render, 0, tile_grid.x * tile_grid.y * sizeof(int)), debug);
 	CHECK_CUDA(cudaMemset(n_consider, 0, tile_grid.x * tile_grid.y * sizeof(int)), debug);
 	CHECK_CUDA(cudaMemset(n_contrib, 0, tile_grid.x * tile_grid.y * sizeof(int)), debug);
@@ -1344,11 +1359,6 @@ void CudaRasterizer::Rasterizer::renderBackward(
 	(void)mode;
 	(void)dist_division_mode;
 	(void)log_folder;
-	(void)dL_dout_all_map;
-	(void)dL_dout_plane_depth;
-	(void)all_maps;
-	(void)all_map_pixels;
-	(void)render_geo;
 	(void)compute_locally;
 	(void)args;
 
@@ -1368,6 +1378,8 @@ void CudaRasterizer::Rasterizer::renderBackward(
 
     const dim3 tile_grid((width + BLOCK_X - 1) / BLOCK_X, (height + BLOCK_Y - 1) / BLOCK_Y, 1);
     const dim3 block(BLOCK_X, BLOCK_Y, 1);
+	const float focal_x = width / (2.0f * tan_fovx);
+	const float focal_y = height / (2.0f * tan_fovy);
 
     const float* color_ptr = rgb;
 
@@ -1392,12 +1404,17 @@ void CudaRasterizer::Rasterizer::renderBackward(
 			imgState.max_contrib,
 			imgState.pixel_colors,
 			dL_dpix,
+			focal_x, focal_y,
+			all_maps,
+			all_map_pixels,
+			dL_dout_all_map,
+			dL_dout_plane_depth,
 			(float3*)dL_dmean2D,
+			(float3*)dL_dmean2D_abs,
 			(float4*)dL_dconic,
 			dL_dopacity,
-			dL_dcolor), debug);
+			dL_dcolor,
+			dL_dall_map,
+			render_geo), debug);
 	}
-
-	if (dL_dmean2D_abs) CHECK_CUDA(cudaMemset(dL_dmean2D_abs, 0, sizeof(float) * P * 3), debug);
-	if (dL_dall_map)    CHECK_CUDA(cudaMemset(dL_dall_map, 0, sizeof(float) * P * NUM_ALL_MAP), debug);
 }

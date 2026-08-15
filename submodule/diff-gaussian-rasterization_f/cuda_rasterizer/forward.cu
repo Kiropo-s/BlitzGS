@@ -296,8 +296,11 @@ renderCUDA(
 	const uint32_t* __restrict__ per_tile_bucket_offset, uint32_t* __restrict__ bucket_to_tile,
 	float* __restrict__ sampled_T, float* __restrict__ sampled_ar,
 	int W, int H,
+	const float focal_x, const float focal_y,
+	const float cx, const float cy,
 	const float2* __restrict__ points_xy_image,
 	const float* __restrict__ features,
+	const float* __restrict__ all_map,
 
 	const bool flag_max_count,
 	float* __restrict__ accum_max_count,
@@ -307,7 +310,10 @@ renderCUDA(
 	uint32_t* __restrict__ n_contrib,
 	uint32_t* __restrict__ max_contrib,
 	const float* __restrict__ bg_color,
-	float* __restrict__ out_color
+	float* __restrict__ out_color,
+	float* __restrict__ out_all_map,
+	float* __restrict__ out_plane_depth,
+	const bool render_geo
 	)
 {
 	// Identify current tile and associated min/max pixel range.
@@ -318,6 +324,9 @@ renderCUDA(
 	uint2 pix = { pix_min.x + block.thread_index().x, pix_min.y + block.thread_index().y };
 	uint32_t pix_id = W * pix.y + pix.x;
 	float2 pixf = { (float)pix.x, (float)pix.y };
+	const float2 ray = render_geo
+		? make_float2((pixf.x - cx) / focal_x, (pixf.y - cy) / focal_y)
+		: make_float2(0.0f, 0.0f);
 
 	// Check if this thread is associated with a valid pixel or outside.
 	bool inside = pix.x < W&& pix.y < H;
@@ -353,6 +362,7 @@ renderCUDA(
 	uint32_t contributor = 0;
 	uint32_t last_contributor = 0;
 	float C[CHANNELS] = { 0 };
+	float All_map[NUM_ALL_MAP] = { 0 };
 
 	float weight_max=0;
 
@@ -420,6 +430,11 @@ renderCUDA(
 			// Eq. (3) from 3D Gaussian splatting paper.
 			for (int ch = 0; ch < CHANNELS; ch++)
 				C[ch] += features[collected_id[j] * CHANNELS + ch] * alpha * T;
+			if (render_geo)
+			{
+				for (int ch = 0; ch < NUM_ALL_MAP; ch++)
+					All_map[ch] += all_map[collected_id[j] * NUM_ALL_MAP + ch] * alpha * T;
+			}
 
 			if(weight_max<alpha * T)
 			{
@@ -450,6 +465,13 @@ renderCUDA(
 		n_contrib[pix_id] = last_contributor;
 		for (int ch = 0; ch < CHANNELS; ch++)
 			out_color[ch * H * W + pix_id] = C[ch] + T * bg_color[ch];	
+		if (render_geo)
+		{
+			for (int ch = 0; ch < NUM_ALL_MAP; ch++)
+				out_all_map[ch * H * W + pix_id] = All_map[ch];
+			const float denominator = -(All_map[0] * ray.x + All_map[1] * ray.y + All_map[2]);
+			out_plane_depth[pix_id] = fabsf(denominator) > 1.0e-8f ? All_map[4] / denominator : 0.0f;
+		}
 	}
 
 	// max reduce the last contributor
@@ -860,8 +882,11 @@ void FORWARD::render(
 	const uint32_t* per_tile_bucket_offset, uint32_t* bucket_to_tile,
 	float* sampled_T, float* sampled_ar,	
 	int W, int H,
+	const float focal_x, const float focal_y,
+	const float cx, const float cy,
 	const float2* means2D,
 	const float* colors,
+	const float* all_map,
 
 	const bool flag_max_count,
 	float* accum_max_count,
@@ -871,7 +896,10 @@ void FORWARD::render(
 	uint32_t* n_contrib,
 	uint32_t* max_contrib,
 	const float* bg_color,
-	float* out_color
+	float* out_color,
+	float* out_all_map,
+	float* out_plane_depth,
+	const bool render_geo
 	)
 {
 	renderCUDA<NUM_CHAFFELS> << <grid, block >> > (
@@ -880,8 +908,11 @@ void FORWARD::render(
 		per_tile_bucket_offset, bucket_to_tile,
 		sampled_T, sampled_ar,		
 		W, H,
+		focal_x, focal_y,
+		cx, cy,
 		means2D,
 		colors,
+		all_map,
 		flag_max_count,
 		accum_max_count,
 		conic_opacity,
@@ -889,7 +920,10 @@ void FORWARD::render(
 		n_contrib,
 		max_contrib,
 		bg_color,
-		out_color
+		out_color,
+		out_all_map,
+		out_plane_depth,
+		render_geo
 		);
 }
 
@@ -1054,6 +1088,4 @@ void FORWARD::preprocess(int P, int D, int M,
 		prefiltered
 		);
 }
-
-
 

@@ -825,6 +825,164 @@ void BACKWARD::preprocess(
 		dL_drot);
 }
 
+// Geometry-only backward pass. RGB keeps using the bucketized kernel above;
+// this pass mirrors the tile traversal used by the geometry forward path.
+template <uint32_t MAP_N>
+__global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
+renderGeometryCUDA(
+	const uint2* __restrict__ ranges,
+	const uint32_t* __restrict__ point_list,
+	int W, int H,
+	float focal_x, float focal_y,
+	const float2* __restrict__ points_xy_image,
+	const float4* __restrict__ conic_opacity,
+	const float* __restrict__ all_maps,
+	const float* __restrict__ all_map_pixels,
+	const float* __restrict__ final_Ts,
+	const uint32_t* __restrict__ n_contrib,
+	const float* __restrict__ dL_dout_all_maps,
+	const float* __restrict__ dL_dout_plane_depths,
+	float3* __restrict__ dL_dmean2D,
+	float3* __restrict__ dL_dmean2D_abs,
+	float4* __restrict__ dL_dconic2D,
+	float* __restrict__ dL_dopacity,
+	float* __restrict__ dL_dall_map)
+{
+	auto block = cg::this_thread_block();
+	const uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
+	const uint2 pix_min = {
+		block.group_index().x * BLOCK_X,
+		block.group_index().y * BLOCK_Y
+	};
+	const uint2 pix = {
+		pix_min.x + block.thread_index().x,
+		pix_min.y + block.thread_index().y
+	};
+	const bool inside = pix.x < W && pix.y < H;
+	const uint32_t pix_id = W * pix.y + pix.x;
+	const float2 pixf = {(float)pix.x, (float)pix.y};
+	const float2 ray = {
+		(pixf.x - 0.5f * W) / focal_x,
+		(pixf.y - 0.5f * H) / focal_y
+	};
+	const uint2 range = ranges[
+		block.group_index().y * horizontal_blocks + block.group_index().x
+	];
+	const int rounds = (range.y - range.x + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
+	bool done = !inside;
+	int to_do = range.y - range.x;
+	__shared__ int collected_id[BLOCK_SIZE];
+	__shared__ float2 collected_xy[BLOCK_SIZE];
+	__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
+	__shared__ float collected_all_maps[MAP_N * BLOCK_SIZE];
+
+	const float T_final = inside ? final_Ts[pix_id] : 0.0f;
+	float T = T_final;
+	uint32_t contributor = to_do;
+	const int last_contributor = inside ? n_contrib[pix_id] : 0;
+	float accumulated[MAP_N] = {0.0f};
+	float last_value[MAP_N] = {0.0f};
+	float dL_dout_all_map[MAP_N] = {0.0f};
+	if (inside) {
+		for (int ch = 0; ch < MAP_N; ++ch)
+			dL_dout_all_map[ch] = dL_dout_all_maps[ch * H * W + pix_id];
+
+		const float3 normal = {
+			all_map_pixels[pix_id],
+			all_map_pixels[H * W + pix_id],
+			all_map_pixels[2 * H * W + pix_id]
+		};
+		const float distance = all_map_pixels[4 * H * W + pix_id];
+		const float normal_dot_ray = normal.x * ray.x + normal.y * ray.y + normal.z;
+		if (fabsf(normal_dot_ray) > 1.0e-8f) {
+			const float depth_grad = dL_dout_plane_depths[pix_id];
+			const float normal_scale = depth_grad * distance /
+				(normal_dot_ray * normal_dot_ray);
+			dL_dout_all_map[0] += normal_scale * ray.x;
+			dL_dout_all_map[1] += normal_scale * ray.y;
+			dL_dout_all_map[2] += normal_scale;
+			dL_dout_all_map[MAP_N - 1] -= depth_grad / normal_dot_ray;
+		}
+	}
+
+	float last_alpha = 0.0f;
+	const float ddelx_dx = 0.5f * W;
+	const float ddely_dy = 0.5f * H;
+	for (int i = 0; i < rounds; ++i, to_do -= BLOCK_SIZE) {
+		block.sync();
+		const int progress = i * BLOCK_SIZE + block.thread_rank();
+		if (range.x + progress < range.y) {
+			const int gaussian_id = point_list[range.y - progress - 1];
+			collected_id[block.thread_rank()] = gaussian_id;
+			collected_xy[block.thread_rank()] = points_xy_image[gaussian_id];
+			collected_conic_opacity[block.thread_rank()] = conic_opacity[gaussian_id];
+			for (int ch = 0; ch < MAP_N; ++ch)
+				collected_all_maps[ch * BLOCK_SIZE + block.thread_rank()] =
+					all_maps[gaussian_id * MAP_N + ch];
+		}
+		block.sync();
+
+		for (int j = 0; !done && j < min(BLOCK_SIZE, to_do); ++j) {
+			--contributor;
+			if (contributor >= last_contributor)
+				continue;
+
+			const float2 xy = collected_xy[j];
+			const float2 d = {xy.x - pixf.x, xy.y - pixf.y};
+			const float4 con_o = collected_conic_opacity[j];
+			const float power = -0.5f *
+				(con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+			if (power > 0.0f)
+				continue;
+
+			const float G = expf(power);
+			const float raw_alpha = con_o.w * G;
+			const float alpha = min(0.99f, raw_alpha);
+			if (alpha < 1.0f / 255.0f)
+				continue;
+
+			T /= 1.0f - alpha;
+			const float value_weight = alpha * T;
+			float dL_dalpha = 0.0f;
+			const int gaussian_id = collected_id[j];
+			for (int ch = 0; ch < MAP_N; ++ch) {
+				const float value = collected_all_maps[ch * BLOCK_SIZE + j];
+				accumulated[ch] = last_alpha * last_value[ch] +
+					(1.0f - last_alpha) * accumulated[ch];
+				last_value[ch] = value;
+				const float channel_grad = dL_dout_all_map[ch];
+				dL_dalpha += (value - accumulated[ch]) * channel_grad;
+				atomicAdd(
+					&dL_dall_map[gaussian_id * MAP_N + ch],
+					value_weight * channel_grad);
+			}
+			dL_dalpha *= T;
+			last_alpha = alpha;
+
+			// alpha is constant in the saturated branch of min(0.99, opacity * G).
+			if (raw_alpha >= 0.99f)
+				continue;
+
+			const float dL_dG = con_o.w * dL_dalpha;
+			const float gdx = G * d.x;
+			const float gdy = G * d.y;
+			const float dG_ddelx = -gdx * con_o.x - gdy * con_o.y;
+			const float dG_ddely = -gdy * con_o.z - gdx * con_o.y;
+			const float mean_grad_x = dL_dG * dG_ddelx * ddelx_dx;
+			const float mean_grad_y = dL_dG * dG_ddely * ddely_dy;
+			atomicAdd(&dL_dmean2D[gaussian_id].x, mean_grad_x);
+			atomicAdd(&dL_dmean2D[gaussian_id].y, mean_grad_y);
+			atomicAdd(&dL_dmean2D_abs[gaussian_id].x, fabsf(mean_grad_x));
+			atomicAdd(&dL_dmean2D_abs[gaussian_id].y, fabsf(mean_grad_y));
+			atomicAdd(&dL_dconic2D[gaussian_id].x, -0.5f * gdx * d.x * dL_dG);
+			atomicAdd(&dL_dconic2D[gaussian_id].y, -0.5f * gdx * d.y * dL_dG);
+			atomicAdd(&dL_dconic2D[gaussian_id].w, -0.5f * gdy * d.y * dL_dG);
+			atomicAdd(&dL_dopacity[gaussian_id], G * dL_dalpha);
+		}
+	}
+}
+
 void BACKWARD::render(
 	const dim3 grid, dim3 block,
 	const uint2* ranges,
@@ -842,10 +1000,18 @@ void BACKWARD::render(
 	const uint32_t* max_contrib,
 	const float* pixel_colors,
 	const float* dL_dpixels,
+	const float focal_x, const float focal_y,
+	const float* all_maps,
+	const float* all_map_pixels,
+	const float* dL_dout_all_map,
+	const float* dL_dout_plane_depth,
 	float3* dL_dmean2D,
+	float3* dL_dmean2D_abs,
 	float4* dL_dconic2D,
 	float* dL_dopacity,
-	float* dL_dcolors)
+	float* dL_dcolors,
+	float* dL_dall_map,
+	const bool render_geo)
 {
 	const int THREADS = 32;
 	PerGaussianRenderCUDA<NUM_CHAFFELS> <<<((B*32) + THREADS - 1) / THREADS,THREADS>>>(
@@ -869,5 +1035,26 @@ void BACKWARD::render(
 		dL_dopacity,
 		dL_dcolors
 		);
+
+	if (render_geo) {
+		renderGeometryCUDA<NUM_ALL_MAP> <<<grid, block>>>(
+			ranges,
+			point_list,
+			W, H,
+			focal_x, focal_y,
+			means2D,
+			conic_opacity,
+			all_maps,
+			all_map_pixels,
+			final_Ts,
+			n_contrib,
+			dL_dout_all_map,
+			dL_dout_plane_depth,
+			dL_dmean2D,
+			dL_dmean2D_abs,
+			dL_dconic2D,
+			dL_dopacity,
+			dL_dall_map);
+	}
 
 }

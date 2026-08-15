@@ -125,3 +125,18 @@ def pixelwise_ssim_with_mask(img1, img2, pixel_mask):
     pixelwise_ssim_loss = pixelwise_ssim_loss * pixel_mask.unsqueeze(0)
 
     return pixelwise_ssim_loss
+
+
+def get_img_grad_weight(img):
+    """PGSR image-gradient weight, with a stable flat-image normalization."""
+    _, height, width = img.shape
+    bottom = img[..., 2:height, 1 : width - 1]
+    top = img[..., 0 : height - 2, 1 : width - 1]
+    right = img[..., 1 : height - 1, 2:width]
+    left = img[..., 1 : height - 1, 0 : width - 2]
+    grad_x = torch.mean(torch.abs(right - left), dim=0, keepdim=True)
+    grad_y = torch.mean(torch.abs(top - bottom), dim=0, keepdim=True)
+    grad = torch.cat((grad_x, grad_y), dim=0).amax(dim=0)
+    grad_range = (grad.max() - grad.min()).clamp_min(1e-8)
+    grad = (grad - grad.min()) / grad_range
+    return F.pad(grad[None, None], (1, 1, 1, 1), value=1.0).squeeze()

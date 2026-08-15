@@ -160,8 +160,11 @@ class OptimizationParams(ParamGroup):
 
 
         self.wo_image_weight = False
-        self.scale_loss_weight = 100.0
-        self.scale_loss_from_iter = 0
+        self.single_view_weight = 0.0
+        self.single_view_weight_from_iter = 7000
+        self.single_view_normal_strategy = "global_depth"
+        self.scale_loss_weight = 30.0
+        self.scale_loss_from_iter = 7000
         self.default_voxel_size = 0.0001
 
         self.use_octree_lod = True

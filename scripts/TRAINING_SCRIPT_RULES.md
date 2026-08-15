@@ -64,8 +64,8 @@ bash -n scripts/train_matrixcity_small_city_aerial.sh
   `_baseline_no_flat` to distinguish it from historical outputs that already
   used the legacy minimum-scale loss.
 - `scripts/train_mill19_building_flat.sh` is the flattened-Gaussian variant.
-  It reuses the baseline workflow and defaults to `scale_loss_weight=100.0`
-  from iteration `0`.
+  It reuses the baseline workflow and defaults to the ablation winner:
+  `scale_loss_weight=30.0` from iteration `7000`.
 - `scripts/ablate_mill19_building_flattening_30k.sh` runs a matched 30k
   screening experiment with six runs: a no-flat baseline; weights `10`, `30`,
   and `100` starting at iteration `7000`; and weight `30` starting at iteration
@@ -74,7 +74,8 @@ bash -n scripts/train_matrixcity_small_city_aerial.sh
   `train/val` splits and shares the validated Mill-19 training parameters.
 - `scripts/train_matrixcity_small_city_aerial.sh` defaults to MatrixCity
   `small_city_aerial` with `train/test` splits. Geometry priors published with
-  MatrixCity are not consumed by this training workflow. Its defaults stay
-  aligned with this fork's training baseline: 4 GPUs, batch size 4, 100000
+  MatrixCity are not consumed by this training workflow. Its flattening defaults
+  are `scale_loss_weight=30.0` from iteration `7000`; other defaults stay
+  aligned with this fork's training setup: 4 GPUs, batch size 4, 100000
   iterations, resolution 4, density control through iteration 20000, and
   importance passes at iterations 15000 and 40000.

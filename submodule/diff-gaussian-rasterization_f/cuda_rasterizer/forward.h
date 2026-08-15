@@ -62,8 +62,11 @@ namespace FORWARD
 		const uint32_t* per_tile_bucket_offset, uint32_t* bucket_to_tile,
 		float* sampled_T, float* sampled_ar,		
 		int W, int H,
+		const float focal_x, const float focal_y,
+		const float cx, const float cy,
 		const float2* points_xy_image,
 		const float* features,
+		const float* all_map,
 		
 		const bool flag_max_count,
 		float* accum_max_count,
@@ -73,7 +76,10 @@ namespace FORWARD
 		uint32_t* n_contrib,
 		uint32_t* max_contrib,
 		const float* bg_color,
-		float* out_color
+		float* out_color,
+		float* out_all_map,
+		float* out_plane_depth,
+		const bool render_geo
 		);
 		
 

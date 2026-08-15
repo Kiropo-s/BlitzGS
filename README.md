@@ -65,21 +65,95 @@ torchrun --standalone --nnodes=1 --nproc-per-node=4 train.py \
     --model_path /path/to/output
 ```
 
+Direct training defaults to the best Mill-19 Building flattening ablation
+setting: `--scale_loss_weight 30 --scale_loss_from_iter 7000`. Pass
+`--scale_loss_weight 0` for an unconstrained Gaussian baseline.
+
+PGSR-style single-view depth-normal consistency is available without external
+geometry priors. It is disabled by default to preserve existing training runs:
+
+```bash
+torchrun --standalone --nnodes=1 --nproc-per-node=4 train.py \
+    --source_path /path/to/canonical/scene \
+    --split train \
+    --model_path /path/to/output \
+    --single_view_weight 0.015 \
+    --single_view_weight_from_iter 7000 \
+    --single_view_normal_strategy global_depth
+```
+
+`global_depth` uses a differentiable depth collective for exact normals across
+GPU image partitions. Use `local_depth` to avoid that collective while masking
+partition rows that do not have a complete finite-difference neighborhood.
+
 ## 🎨 Rendering and Evaluation
+
+Operator manuals:
+
+- [RGB evaluation](doc/RGB_EVALUATION.md)
+- [Geometry evaluation](doc/GEOMETRY_EVALUATION.md)
 
 ```bash
 # Render a trained model (multi-GPU)
 torchrun --nproc_per_node <num_gpus> render_c.py \
     -m <model_path> \
     -s <canonical_scene_root> \
-    --split <val_or_test> \
+    --split test \
     --resolution 4 \
     --iteration <max_iters> \
     --skip_train --eval
 
 # Compute PSNR / SSIM / LPIPS
-python metrics.py -m <model_path> --mode <split_name> --num_gpus <num_gpus>
+python metrics.py -m <model_path> --mode test --num_gpus <num_gpus>
 ```
+
+### Geometry benchmark (MatrixCity)
+
+The independent geometry benchmark follows CityGaussianV2's mesh-to-reference
+point-cloud protocol: render plane depth from training views, fuse an Open3D
+TSDF mesh, back-project the canonical test GT z-depth prior, then report
+bidirectional Precision / Recall / F1 at fixed scene-unit thresholds.
+
+```bash
+torchrun --standalone --nproc_per_node <num_gpus> geometry_benchmark.py \
+    -m <model_path> \
+    -s <contract_v2_matrixcity_scene_root> \
+    --resolution 4 \
+    --fusion-split train \
+    --reference-id matrixcity_gt_depth \
+    --protocol configs/geometry/matrixcity_scene_v1.json
+```
+
+The command resumes reusable float depth caches under
+`test/ours_<iteration>/geometry/depth_train`, writes `fuse.ply` and
+`fuse_post.ply`, and stores the final protocol and scores in
+`geometry_results_test.json`. Thresholds, TSDF dimensions, camera translations,
+and decoded depths must share the canonical scene unit. MatrixCity's declared
+depth scale and valid range are applied automatically. Use `--reference-id`
+when more than one geometry-ready reference exists. `--render-only` stops after
+producing the reusable prediction depth cache.
+
+The geometry protocol fixes the prediction render resolution to `4` and uses
+the complete Gaussian checkpoint without Octree LOD filtering, matching the
+RGB evaluation render path. Mesh surfaces are sampled by physical area at
+`surface_samples_per_voxel` samples per evaluation-voxel area, capped by
+`max_points`; sampling density is therefore independent of mesh tessellation.
+
+Contract v2 composes MatrixCity's source-depth and pose scales in the toolkit,
+so `small_city_aerial` declares effective scale `0.0001` and canonical maximum
+`6.5`. `--reference-depth-scale` and `--depth-trunc` are diagnostic-only and
+require `--allow-unsafe-reference-overrides`; such results are recorded as
+`comparable=false`. Limited fusion or reference views are also non-comparable.
+
+The cache manifest uses relative paths and fingerprints the dataset contract,
+camera records, protocol, and complete checkpoint state. The checkpoint
+fingerprint covers `point_cloud.ply` and the sibling `octree_state.pt` when it
+exists. Formal geometry evaluation rejects contract v1. RGB training remains
+compatible with canonical v1 and v2 scenes.
+
+This implementation is protocol-compatible in spirit with CityGaussianV2 and
+the Tanks and Temples precision/recall evaluation; it does not copy their
+evaluation source.
 
 ## 📞 Contact
 

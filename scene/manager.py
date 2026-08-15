@@ -38,7 +38,8 @@ class Scene:
     gaussians: GaussianModel
 
     def __init__(
-        self, args, gaussians: GaussianModel, context, load_iteration=None, shuffle=True
+        self, args, gaussians: GaussianModel, context, load_iteration=None, shuffle=True,
+        read_only=False, compute_nearest=True,
     ):
         """b
         :param path: Path to colmap scene main folder.
@@ -68,7 +69,7 @@ class Scene:
             SceneInfo,
         )
 
-        if not self.loaded_iter:
+        if not self.loaded_iter and not read_only:
             points = self.save_ply(scene_info.point_cloud, args.ratio, os.path.join(self.model_path, "input.ply"))
             json_cams = []
             camlist = []
@@ -114,6 +115,7 @@ class Scene:
         preload_threshold = getattr(args, "preload_dataset_to_gpu_threshold", 3)
         if (
             dataset_size_in_GB < preload_threshold
+            and not getattr(args, "skip_camera_images", False)
         ):  # 10GB memory limit for dataset
             log_file.write(
                 f"[NOTE]: Preloading dataset({dataset_size_in_GB}GB) to GPU. Disable local_sampling and distributed_dataset_storage.\n"
@@ -170,11 +172,12 @@ class Scene:
                 )
             )
 
-        print("computing nearest_id")
+        if compute_nearest:
+            print("computing nearest_id")
         self.world_view_transforms = []
         camera_centers = []
         center_rays = []
-        if not args.eval:
+        if not args.eval and compute_nearest:
             for id, cur_cam in enumerate(self.train_cameras):
                 self.world_view_transforms.append(cur_cam.world_view_transform)
                 camera_centers.append(cur_cam.camera_center)
@@ -221,10 +224,12 @@ class Scene:
             )
         elif hasattr(args, "load_ply_path"):
             self.gaussians.load_ply(args.load_ply_path)
-        else:
+        elif not read_only:
             self.gaussians.create_from_pcd(
                 points, self.cameras_extent, cameras=self.train_cameras
             )
+        else:
+            raise ValueError("read_only Scene requires load_iteration or args.load_ply_path")
 
         utils.check_initial_gpu_memory_usage("after initializing point cloud", context)
         utils.log_cpu_memory_usage("after loading initial 3dgs points", context)

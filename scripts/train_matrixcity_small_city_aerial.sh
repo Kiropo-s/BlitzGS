@@ -64,6 +64,8 @@ DENSIFICATION_INTERVAL="${DENSIFICATION_INTERVAL:-500}"
 SIMP_ITERATION1="${SIMP_ITERATION1:-15000}"
 SIMP_ITERATION2="${SIMP_ITERATION2:-40000}"
 IMP_METRIC="${IMP_METRIC:-outdoor}"
+SCALE_LOSS_WEIGHT="${SCALE_LOSS_WEIGHT:-30.0}"
+SCALE_LOSS_FROM_ITER="${SCALE_LOSS_FROM_ITER:-7000}"
 
 RUN_TRAIN="${RUN_TRAIN:-1}"
 RUN_RENDER="${RUN_RENDER:-1}"
@@ -114,6 +116,8 @@ echo " Batch size:       ${BATCH_SIZE}"
 echo " Resolution:       ${RESOLUTION}"
 echo " Densify until:    ${DENSIFY_UNTIL_ITER}"
 echo " Simplify at:      ${SIMP_ITERATION1}, ${SIMP_ITERATION2}"
+echo " Flatten weight:   ${SCALE_LOSS_WEIGHT}"
+echo " Flatten from:     ${SCALE_LOSS_FROM_ITER}"
 echo " Stages:           train=${RUN_TRAIN} render=${RUN_RENDER} metrics=${RUN_METRICS}"
 echo "============================================================"
 
@@ -143,6 +147,8 @@ if [[ "${RUN_TRAIN}" == "1" ]]; then
             --model_path "${MODEL_PATH}" \
             --resolution "${RESOLUTION}" \
             --iterations "${MAX_ITERS}" \
+            --scale_loss_weight "${SCALE_LOSS_WEIGHT}" \
+            --scale_loss_from_iter "${SCALE_LOSS_FROM_ITER}" \
             --test_iterations 999999 \
             --densify_until_iter "${DENSIFY_UNTIL_ITER}" \
             --densification_interval "${DENSIFICATION_INTERVAL}" \

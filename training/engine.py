@@ -25,8 +25,15 @@ from tqdm import tqdm
 from utils.image_utils import psnr
 import torch.distributed as dist
 from training.batching import sample_camera_batch
-from training.losses import compute_flattening_loss
-from training.reporting import log_flattening_diagnostics
+from training.losses import (
+    SINGLE_VIEW_NORMAL_STRATEGIES,
+    compute_flattening_loss,
+    compute_single_view_normal_loss,
+)
+from training.reporting import (
+    log_flattening_diagnostics,
+    log_single_view_normal_diagnostics,
+)
 from scene.gaussian_lifecycle import GaussianLifecycle
 import torchvision
 from os import makedirs
@@ -70,6 +77,7 @@ def visualize_scalars(scalar_tensor: torch.Tensor) -> np.ndarray:
 def training(dataset_args, opt_args, pipe_args, args, log_file, context):
     distributed = context.distributed
     group = distributed.default_group
+    SINGLE_VIEW_NORMAL_STRATEGIES.get(opt_args.single_view_normal_strategy)
 
     # Init auxiliary tools
     timers = Timer(args, context)
@@ -181,7 +189,10 @@ def training(dataset_args, opt_args, pipe_args, args, log_file, context):
             retain_grad=retain_grad,
             batched_strategies=batched_strategies,
             mode="train",
-            return_plane = False,
+            return_plane=(
+                opt_args.single_view_weight > 0
+                and iteration > opt_args.single_view_weight_from_iter
+            ),
             iterations = iteration,
             context=context,
         )
@@ -214,6 +225,22 @@ def training(dataset_args, opt_args, pipe_args, args, log_file, context):
             opt=opt_args,
             context=context,
         )
+
+        normal_losses = [loss_sum.detach() * 0.0 for _ in batched_cameras]
+        normal_enabled = (
+            opt_args.single_view_weight > 0
+            and iteration > opt_args.single_view_weight_from_iter
+        )
+        if normal_enabled:
+            normal_losses = [
+                compute_single_view_normal_loss(
+                    camera, render_pkg, strategy, opt_args, context
+                )
+                for camera, render_pkg, strategy in zip(
+                    batched_cameras, batched_return_dict, batched_strategies
+                )
+            ]
+            loss_sum = loss_sum + torch.stack(normal_losses).sum()
 
         flattening_loss = gaussians.get_scaling.sum() * 0.0
         mean_min_scale = flattening_loss.detach()
@@ -251,6 +278,20 @@ def training(dataset_args, opt_args, pipe_args, args, log_file, context):
             timers.stop("finish_strategy_final")
 
             timers.start("sync_loss_and_log")
+            normal_losses_for_log = torch.stack(
+                [normal_loss.detach() for normal_loss in normal_losses]
+            )
+            if group.size() > 1:
+                dist.all_reduce(
+                    normal_losses_for_log, op=dist.ReduceOp.SUM, group=group
+                )
+            if normal_enabled and distributed.local_rank == 0 and log_flattening:
+                log_single_view_normal_diagnostics(
+                    log_file,
+                    iteration,
+                    normal_losses_for_log,
+                    opt_args.single_view_normal_strategy,
+                )
             batched_losses = torch.tensor(batched_losses, device="cuda")
             if group.size() > 1:
                 dist.all_reduce(batched_losses, op=dist.ReduceOp.SUM, group=group)
